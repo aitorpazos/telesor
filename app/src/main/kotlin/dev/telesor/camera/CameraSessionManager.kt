@@ -1,7 +1,6 @@
 package dev.telesor.camera
 
 import android.content.Context
-import android.os.Build
 import android.util.Log
 import android.util.Size
 import android.view.Surface
@@ -53,7 +52,6 @@ class CameraSessionManager(
 
     // Consumer components
     private var decoder: H264Decoder? = null
-    private var virtualCameraManager: VirtualCameraManager? = null
 
     private val _state = MutableStateFlow(CameraSessionState.IDLE)
     val state: StateFlow<CameraSessionState> = _state
@@ -73,11 +71,12 @@ class CameraSessionManager(
 
     /**
      * Start camera capture and encoding on the provider side.
-     * Called when a StartCamera packet is received from the consumer.
+     * Called when a StartCamera packet is received from the consumer (or locally).
      */
     fun startProvider(
         lifecycleOwner: LifecycleOwner,
         request: TelesorPacket.StartCamera,
+        previewSurface: Surface? = null,
     ) {
         if (role != DeviceRole.PROVIDER) return
         if (_state.value == CameraSessionState.STREAMING) return
@@ -88,7 +87,7 @@ class CameraSessionManager(
 
         sessionScope.launch {
             try {
-                // 1. Start camera capture
+                // 1. Start camera capture (CameraX binds on Main inside capture.start)
                 val capture = CameraCapture(context)
                 cameraCapture = capture
 
@@ -99,6 +98,18 @@ class CameraSessionManager(
                     height = request.height,
                     fps = request.fps,
                     useFrontCamera = useFront,
+                    previewSurface = previewSurface?.let { surface ->
+                        androidx.camera.core.Preview.SurfaceProvider { surfaceRequest ->
+                            if (surface.isValid) {
+                                surfaceRequest.provideSurface(
+                                    surface,
+                                    androidx.core.content.ContextCompat.getMainExecutor(context),
+                                ) { /* CameraX retries with a fresh request if the result is an error */ }
+                            }
+                            // Invalid surface: provide nothing; CameraX cancels the
+                            // request when the use case is unbound.
+                        }
+                    },
                 )
 
                 // 2. Start H.264 encoder
@@ -150,6 +161,7 @@ class CameraSessionManager(
 
     fun stopProvider() {
         if (role != DeviceRole.PROVIDER) return
+        if (_state.value == CameraSessionState.IDLE) return
         _state.value = CameraSessionState.STOPPING
 
         encoder?.stop()
@@ -164,6 +176,7 @@ class CameraSessionManager(
         _state.value = CameraSessionState.IDLE
         _streamInfo.value = null
 
+        // Notify the consumer from a scope that outlives this call; failure is non-fatal.
         CoroutineScope(Dispatchers.IO).launch {
             try { channel.send(TelesorPacket.CameraStopped) } catch (_: Exception) {}
         }
@@ -175,15 +188,16 @@ class CameraSessionManager(
 
     /**
      * Start receiving and decoding camera stream on the consumer side.
-     * Called after receiving CameraStarted from the provider.
+     * Called after receiving CameraStarted from the provider, once a preview
+     * surface exists (coordination is done by the owning service).
      *
      * @param previewSurface  Surface for in-app preview display
-     * @param useVirtualCamera  If true, also create a system-level VirtualCamera
+     * @param useVirtualCamera  Experimental; disabled in production (see VirtualCameraManager)
      */
     fun startConsumer(
         cameraStarted: TelesorPacket.CameraStarted,
-        previewSurface: Surface?,
-        useVirtualCamera: Boolean = true,
+        previewSurface: Surface,
+        useVirtualCamera: Boolean = false,
     ) {
         if (role != DeviceRole.CONSUMER) return
         if (_state.value == CameraSessionState.STREAMING) return
@@ -203,40 +217,19 @@ class CameraSessionManager(
 
         sessionScope.launch {
             try {
-                // Determine which surface to decode to
-                var decodeSurface = previewSurface
-
-                // Try to create VirtualCamera if requested and available
-                if (useVirtualCamera && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-                    val vcm = VirtualCameraManager(context)
-                    virtualCameraManager = vcm
-
-                    val created = vcm.create(
-                        width = info.width,
-                        height = info.height,
-                        fps = info.fps,
-                    )
-
-                    if (created && vcm.cameraSurface != null) {
-                        decodeSurface = vcm.cameraSurface
-                        Log.i(TAG, "Using VirtualCamera surface")
-                    } else {
-                        Log.w(TAG, "VirtualCamera not available, using preview surface only")
-                        virtualCameraManager?.destroy()
-                        virtualCameraManager = null
-                    }
+                // The system-wide virtual camera is an open platform gap: creating it
+                // requires a signature-level VirtualDeviceService permission that a
+                // normal app (or Shizuku reflection) cannot legitimately obtain. The
+                // in-app preview is the supported path; VirtualCameraManager documents
+                // the experimental backend and refuses to fake success.
+                if (useVirtualCamera) {
+                    Log.w(TAG, "Virtual camera requested but disabled: $VIRTUAL_CAMERA_UNAVAILABLE_REASON")
                 }
 
-                if (decodeSurface == null) {
-                    Log.e(TAG, "No output surface available")
-                    _state.value = CameraSessionState.ERROR
-                    return@launch
-                }
-
-                // Start decoder
+                // Start decoder against the in-app preview surface
                 val dec = H264Decoder(info.width, info.height)
                 decoder = dec
-                dec.prepare(decodeSurface)
+                dec.prepare(previewSurface)
 
                 _state.value = CameraSessionState.STREAMING
 
@@ -254,15 +247,14 @@ class CameraSessionManager(
 
     fun stopConsumer() {
         if (role != DeviceRole.CONSUMER) return
+        if (_state.value == CameraSessionState.IDLE) return
         _state.value = CameraSessionState.STOPPING
 
         decoder?.stop()
-        virtualCameraManager?.destroy()
 
         scope?.cancel()
         scope = null
         decoder = null
-        virtualCameraManager = null
 
         _state.value = CameraSessionState.IDLE
         _streamInfo.value = null
@@ -295,7 +287,12 @@ class CameraSessionManager(
             }
             is TelesorPacket.CameraStarted -> {
                 if (role == DeviceRole.CONSUMER) {
-                    startConsumer(packet, previewSurface)
+                    val surface = previewSurface
+                    if (surface != null && surface.isValid) {
+                        startConsumer(packet, surface)
+                    } else {
+                        Log.w(TAG, "CameraStarted ignored: no valid preview surface")
+                    }
                 }
             }
             is TelesorPacket.StopCamera -> {
@@ -305,6 +302,9 @@ class CameraSessionManager(
                 stopConsumer()
             }
             is TelesorPacket.RequestKeyFrame -> {
+                // Real IDR recovery: ask the codec for a sync frame, then re-send
+                // the cached SPS/PPS so the decoder can (re)initialize cleanly.
+                encoder?.requestSyncFrame()
                 CoroutineScope(Dispatchers.IO).launch {
                     sender?.sendConfig()
                 }

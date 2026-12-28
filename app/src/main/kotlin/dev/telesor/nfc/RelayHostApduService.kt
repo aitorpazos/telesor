@@ -3,9 +3,13 @@ package dev.telesor.nfc
 import android.nfc.cardemulation.HostApduService
 import android.os.Bundle
 import android.util.Log
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "RelayHostApdu"
@@ -23,12 +27,19 @@ private const val TAG = "RelayHostApdu"
  *   → Provider sends NfcApduResponse back
  *   → We return the response to the external NFC reader
  *
- * This enables use cases like:
- *   - FIDO2/passkey scanning: external reader reads "virtual tag" on consumer,
- *     which transparently proxies to a real FIDO2 key on the provider
- *   - Any ISO-DEP based protocol relay
+ * Concurrency contract:
+ * - [processCommandApdu] returns null immediately and answers asynchronously
+ *   via [sendResponseApdu], so the binder thread stays responsive.
+ * - Every request has a unique ID; responses are matched by ID only. A late
+ *   response from a previous tag session finds no pending entry and is dropped,
+ *   so it can never cross into a new session.
+ * - [onDeactivated] and [onDestroy] cancel all pending waits unconditionally
+ *   (no Activity reference needed).
+ * - Raw APDU bytes are never logged.
  */
 class RelayHostApduService : HostApduService() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     override fun processCommandApdu(commandApdu: ByteArray, extras: Bundle?): ByteArray? {
         val relay = activeRelay
@@ -37,32 +48,27 @@ class RelayHostApduService : HostApduService() {
             return SW_CONDITIONS_NOT_SATISFIED
         }
 
-        val hexCmd = commandApdu.toHex()
         val requestId = nextRequestId.getAndIncrement()
-        Log.d(TAG, "APDU [$requestId]: $hexCmd")
+        val command = commandApdu.copyOf()
 
-        // processCommandApdu runs on the binder thread.
-        // We need to block until we get the response from the remote provider.
-        // Return null to use sendResponseApdu() asynchronously would be cleaner,
-        // but many NFC stacks expect a synchronous response.
-        // We use runBlocking with a timeout to avoid hanging forever.
-        return try {
-            runBlocking {
-                val response = withTimeoutOrNull(RELAY_TIMEOUT_MS) {
-                    relay.relayApdu(commandApdu, requestId)
-                }
-                if (response != null) {
-                    Log.d(TAG, "APDU [$requestId] response: ${response.toHex()}")
-                    response
-                } else {
-                    Log.w(TAG, "APDU [$requestId] timeout after ${RELAY_TIMEOUT_MS}ms")
-                    SW_TIMEOUT
-                }
+        scope.launch {
+            val response: ByteArray? = try {
+                withTimeoutOrNull(RELAY_TIMEOUT_MS) { relay.relayApdu(command, requestId) }
+            } catch (e: Exception) {
+                Log.w(TAG, "APDU relay failed for request $requestId", e)
+                null
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "APDU relay error", e)
-            SW_INTERNAL_ERROR
+            // A response that arrives after deactivation belongs to a dead session;
+            // sending it is harmless but we skip it to keep sessions clean.
+            when {
+                response != null && activeRelay === relay ->
+                    runCatching { sendResponseApdu(response) }
+                        .onFailure { Log.w(TAG, "sendResponseApdu failed", it) }
+                response == null -> runCatching { sendResponseApdu(SW_TIMEOUT) }
+            }
         }
+
+        return null // asynchronous: response delivered via sendResponseApdu
     }
 
     override fun onDeactivated(reason: Int) {
@@ -72,7 +78,14 @@ class RelayHostApduService : HostApduService() {
             else -> "UNKNOWN($reason)"
         }
         Log.d(TAG, "Deactivated: $reasonStr")
+        // Session-scoped cancellation: nothing pending survives into the next session.
         activeRelay?.onDeactivated()
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        RelayHostApduService.activeRelay = null
+        super.onDestroy()
     }
 
     companion object {
@@ -86,7 +99,6 @@ class RelayHostApduService : HostApduService() {
         // Standard SW (Status Word) error codes
         private val SW_CONDITIONS_NOT_SATISFIED = byteArrayOf(0x69.toByte(), 0x85.toByte())
         private val SW_TIMEOUT = byteArrayOf(0x6F.toByte(), 0x01.toByte())
-        private val SW_INTERNAL_ERROR = byteArrayOf(0x6F.toByte(), 0x00.toByte())
     }
 }
 
@@ -113,15 +125,15 @@ interface ApduRelay {
 /**
  * Thread-safe store for pending APDU responses.
  *
- * The HCE service sends a command and blocks waiting for a response.
- * The channel packet handler delivers the response here, unblocking the waiter.
+ * Entries are keyed by unique request IDs and removed on delivery,
+ * cancellation, timeout or explicit removal — never left behind.
  */
 class PendingApduResponses {
-    private val pending = java.util.concurrent.ConcurrentHashMap<Long, CompletableDeferred<ByteArray>>()
+    private val pending = ConcurrentHashMap<Long, kotlinx.coroutines.CompletableDeferred<ByteArray>>()
 
     /** Create a deferred for the given request ID. */
-    fun expect(requestId: Long): CompletableDeferred<ByteArray> {
-        val deferred = CompletableDeferred<ByteArray>()
+    fun expect(requestId: Long): kotlinx.coroutines.CompletableDeferred<ByteArray> {
+        val deferred = kotlinx.coroutines.CompletableDeferred<ByteArray>()
         pending[requestId] = deferred
         return deferred
     }
@@ -133,16 +145,19 @@ class PendingApduResponses {
             deferred.complete(response)
             true
         } else {
-            Log.w(TAG, "No pending request for ID $requestId")
+            Log.w(TAG, "No pending request for ID $requestId (late or stale response dropped)")
             false
         }
     }
 
-    /** Cancel all pending requests (e.g., on disconnect). */
+    /** Remove a pending entry without completing it (finally-style cleanup). */
+    fun remove(requestId: Long) {
+        pending.remove(requestId)
+    }
+
+    /** Cancel all pending requests (e.g., on disconnect or tag deactivation). */
     fun cancelAll() {
-        pending.forEach { (_, deferred) ->
-            deferred.cancel()
-        }
+        pending.values.forEach { it.cancel() }
         pending.clear()
     }
 }

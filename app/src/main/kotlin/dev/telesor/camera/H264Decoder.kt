@@ -31,6 +31,13 @@ class H264Decoder(
     private var isConfigured = false
 
     /**
+     * Serializes codec teardown. [stop] (called from the service/UI thread) and
+     * [decodeLoop]'s finally block (IO dispatcher) can race; without this lock
+     * both would stop/release the same MediaCodec, which is undefined behavior.
+     */
+    private val teardownLock = Any()
+
+    /**
      * Start the decoder. The [outputSurface] receives decoded frames.
      *
      * Does NOT start decoding — call [decodeLoop] for that.
@@ -94,8 +101,17 @@ class H264Decoder(
                     continue
                 }
 
-                // Feed to decoder
-                val inputIndex = decoder.dequeueInputBuffer(10_000)
+                // Feed to decoder. Wait bounded time for a free input buffer:
+                // silently dropping a P-frame corrupts the stream until the next
+                // IDR, so only give up after the codec looks wedged.
+                var inputIndex = -1
+                var waits = 0
+                while (inputIndex < 0 && coroutineContext.isActive && waits < 50) {
+                    inputIndex = decoder.dequeueInputBuffer(10_000)
+                    if (inputIndex < 0) {
+                        waits++
+                    }
+                }
                 if (inputIndex >= 0) {
                     val inputBuffer = decoder.getInputBuffer(inputIndex)!!
                     inputBuffer.clear()
@@ -108,6 +124,8 @@ class H264Decoder(
                     }
 
                     decoder.queueInputBuffer(inputIndex, 0, h264Data.size, timestamp, codecFlags)
+                } else {
+                    Log.w(TAG, "No decoder input buffer after ${waits * 10}ms; dropping ${h264Data.size}B frame")
                 }
 
                 // Drain output — render to surface
@@ -121,12 +139,7 @@ class H264Decoder(
         } catch (e: Exception) {
             if (coroutineContext.isActive) Log.e(TAG, "Decode loop error", e)
         } finally {
-            try {
-                decoder.stop()
-                decoder.release()
-            } catch (_: Exception) {}
-            codec = null
-            isConfigured = false
+            releaseCodec()
             Log.i(TAG, "Decoder stopped after $frameCount frames")
         }
     }
@@ -141,11 +154,25 @@ class H264Decoder(
     }
 
     fun stop() {
-        try {
-            codec?.stop()
-            codec?.release()
-        } catch (_: Exception) {}
-        codec = null
-        isConfigured = false
+        releaseCodec()
+    }
+
+    /** Idempotent, thread-safe codec teardown under [teardownLock]. */
+    private fun releaseCodec() {
+        synchronized(teardownLock) {
+            val c = codec ?: return
+            codec = null
+            isConfigured = false
+            try {
+                c.stop()
+            } catch (_: Exception) {
+                // Already stopped/errored — release below is still required.
+            }
+            try {
+                c.release()
+            } catch (_: Exception) {
+                // Best effort; codec may already be released by the framework.
+            }
+        }
     }
 }

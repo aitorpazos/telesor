@@ -31,7 +31,7 @@ class H264EncoderTest {
             timestampNs = 0L,
         )
 
-        val result = H264Encoder.convertToI420(frame, ySize + uvSize * 2)
+        val result = H264Encoder.convertToI420(frame)
         assertEquals(ySize + uvSize * 2, result.size)
 
         // Y plane should be copied as-is
@@ -84,7 +84,7 @@ class H264EncoderTest {
             timestampNs = 0L,
         )
 
-        val result = H264Encoder.convertToI420(frame, ySize + uvSize * 2)
+        val result = H264Encoder.convertToI420(frame)
         assertEquals(ySize + uvSize * 2, result.size)
 
         // Verify U and V planes are correctly de-interleaved
@@ -134,7 +134,7 @@ class H264EncoderTest {
             timestampNs = 0L,
         )
 
-        val result = H264Encoder.convertToI420(frame, ySize + uvSize * 2)
+        val result = H264Encoder.convertToI420(frame)
 
         // Verify Y plane strips padding
         for (row in 0 until h) {
@@ -163,7 +163,28 @@ class H264EncoderTest {
             timestampNs = 0L,
         )
 
-        val result = H264Encoder.convertToI420(frame, expectedSize)
+        val result = H264Encoder.convertToI420(frame)
         assertEquals(expectedSize, result.size)
+    }
+
+    @Test
+    fun `convertToI420 rejects odd dimensions`() {
+        val frame = YuvFrame(
+            yPlane = ByteArray(3),
+            uPlane = ByteArray(1),
+            vPlane = ByteArray(1),
+            yRowStride = 3,
+            uvRowStride = 1,
+            uvPixelStride = 1,
+            width = 3,
+            height = 1,
+            timestampNs = 0L,
+        )
+        try {
+            H264Encoder.convertToI420(frame)
+            fail("Odd dimensions must be rejected")
+        } catch (_: IllegalArgumentException) {
+            // Expected
+        }
     }
 }

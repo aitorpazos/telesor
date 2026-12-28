@@ -234,17 +234,22 @@ class NfcSessionManager(
         val relay = object : ApduRelay {
             override suspend fun relayApdu(command: ByteArray, requestId: Long): ByteArray {
                 val deferred = pendingResponses.expect(requestId)
-
-                // Send command to provider
-                channel.send(
-                    TelesorPacket.NfcApduCommand(
-                        apdu = command.toHex(),
-                        requestId = requestId,
+                try {
+                    // Send command to provider
+                    channel.send(
+                        TelesorPacket.NfcApduCommand(
+                            apdu = command.toHex(),
+                            requestId = requestId,
+                        )
                     )
-                )
 
-                // Wait for response (timeout handled by caller)
-                return deferred.await()
+                    // Wait for response (timeout handled by caller)
+                    return deferred.await()
+                } finally {
+                    // The table entry is removed on success, timeout, cancellation
+                    // or send failure — a late response can never match afterwards.
+                    pendingResponses.remove(requestId)
+                }
             }
 
             override fun onDeactivated() {

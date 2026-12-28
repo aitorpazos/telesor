@@ -12,19 +12,24 @@ import java.util.concurrent.Executors
 
 private const val TAG = "VirtualCameraManager"
 
+/** Honest, user-facing reason the system-wide virtual camera is unavailable. */
+const val VIRTUAL_CAMERA_UNAVAILABLE_REASON =
+    "System-wide virtual camera requires platform (signature) integration; " +
+        "in-app preview is used instead"
+
 /**
  * Manages creation of a system-level VirtualCamera via VirtualDeviceManager.
  *
- * This requires Android 15 (API 35) and Shizuku for the CREATE_VIRTUAL_DEVICE
- * permission (which is @SystemApi / signature|privileged).
+ * **STATUS: OPEN PLATFORM GAP — DISABLED IN PRODUCTION.**
+ * Creating a virtual camera that is visible system-wide requires the
+ * signature-privileged VirtualDeviceService APIs (an authenticated companion
+ * device association with DEVICE_POLICY_CUSTOM camera policy). A normal app
+ * cannot obtain this: associationId=0 / policy reflection does not work, and
+ * Shizuku does not grant signature permissions to third-party callers. The
+ * reflection-based attempt below is kept only as an experimental reference;
+ * [create] refuses to run unless explicitly enabled, and never fakes success.
  *
- * All VirtualDeviceManager / VirtualCamera APIs are @SystemApi, so we access
- * them via reflection to avoid compile-time dependency on hidden APIs.
- *
- * When active, the virtual camera appears in CameraManager.getCameraIdList()
- * for ALL apps on the device — video calls, QR scanners, etc. all see it.
- *
- * Architecture:
+ * Architecture (if a platform integration ever lands):
  *   Remote camera frames → H264Decoder → Surface ← VirtualCamera reads from
  */
 @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM) // API 35
@@ -45,21 +50,24 @@ class VirtualCameraManager(private val context: Context) {
     /**
      * Create a VirtualDevice and register a VirtualCamera.
      *
-     * This call goes through Shizuku to access the @SystemApi.
-     * All classes are accessed via reflection since they are not in the public SDK.
+     * Disabled in production: the reflection path below cannot legitimately
+     * obtain the required signature permission, and a partial creation would
+     * mislead users into thinking the system-wide camera works. Pass
+     * [experimentalOverride] = true only from developer tooling.
      *
-     * @param width   Camera resolution width
-     * @param height  Camera resolution height
-     * @param fps     Max frame rate
-     * @param facing  LENS_FACING_FRONT or LENS_FACING_BACK
-     * @return true if creation succeeded
+     * @return true only if creation genuinely succeeded
      */
     fun create(
         width: Int = 1280,
         height: Int = 720,
         fps: Int = 30,
         facing: Int = CameraCharacteristics.LENS_FACING_FRONT,
+        experimentalOverride: Boolean = false,
     ): Boolean {
+        if (!experimentalOverride) {
+            Log.i(TAG, "Virtual camera disabled: $VIRTUAL_CAMERA_UNAVAILABLE_REASON")
+            return false
+        }
         if (!ShizukuHelper.isAvailable()) {
             Log.e(TAG, "Shizuku not available — cannot create virtual camera")
             return false

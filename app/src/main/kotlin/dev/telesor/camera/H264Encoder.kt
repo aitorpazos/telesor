@@ -2,7 +2,9 @@ package dev.telesor.camera
 
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Bundle
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -26,14 +28,19 @@ data class EncodedFrame(
 /**
  * Hardware H.264 encoder using MediaCodec.
  *
- * Consumes YUV frames from [CameraCapture.frameChannel] and produces
- * encoded H.264 NAL units into [outputChannel].
- *
  * Tuned for low-latency streaming:
  * - Baseline profile for compatibility
  * - CBR rate control
  * - 1-second keyframe interval
  * - Low latency priority
+ *
+ * Congestion policy (explicit, not silent):
+ * - Config (SPS/PPS) and keyframe outputs are delivered reliably (suspending send).
+ * - Delta frames may be dropped when the sender is behind; every drop schedules a
+ *   real IDR via MediaCodec PARAMETER_KEY_REQUEST_SYNC_FRAME so the stream
+ *   recovers with an actual keyframe, not a re-sent SPS header.
+ * - Input raw frames are bounded upstream (CameraCapture uses a capacity-2 channel
+ *   with trySend), so encoder backpressure drops raw frames, never encoded references.
  */
 class H264Encoder(
     private val width: Int,
@@ -42,14 +49,20 @@ class H264Encoder(
     private val bitrate: Int = 2_000_000, // 2 Mbps default
 ) {
     private var codec: MediaCodec? = null
+    private val codecLock = Any()
+
+    @Volatile
+    private var syncFrameRequested = false
 
     /** Encoded output frames. Consumer reads from here. */
     val outputChannel = Channel<EncodedFrame>(capacity = Channel.BUFFERED)
 
     /**
      * Configure and start the encoder. Call once before [encodeLoop].
+     * Validates that the selected encoder actually supports the requested size.
      */
     fun start() {
+        require(width > 0 && height > 0) { "Invalid encoder dimensions ${width}x${height}" }
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
@@ -63,11 +76,38 @@ class H264Encoder(
             setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time priority
         }
 
-        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        encoder.start()
-        codec = encoder
+        val encoder = createSupportedEncoder(format)
+        synchronized(codecLock) {
+            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            encoder.start()
+            codec = encoder
+        }
         Log.i(TAG, "Encoder started: ${width}x${height} @ ${bitrate / 1000}kbps, ${fps}fps")
+    }
+
+    /** Pick an AVC encoder whose capabilities cover the requested resolution. */
+    private fun createSupportedEncoder(format: MediaFormat): MediaCodec {
+        val mime = format.getString(MediaFormat.KEY_MIME)!!
+        val candidates = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            .filter { it.isEncoder && it.supportedTypes.contains(mime) }
+        for (info in candidates) {
+            val caps = info.getCapabilitiesForType(mime).videoCapabilities
+            if (caps != null && caps.isSizeSupported(width, height)) {
+                Log.i(TAG, "Using encoder ${info.name} for ${width}x${height}")
+                return MediaCodec.createByCodecName(info.name)
+            }
+        }
+        // Fall back to the default encoder; configure() will fail loudly if unsupported.
+        Log.w(TAG, "No encoder explicitly supports ${width}x${height}; trying default")
+        return MediaCodec.createEncoderByType(mime)
+    }
+
+    /**
+     * Ask the codec to emit a real IDR as soon as possible (e.g. after drops
+     * or on consumer request). This is the MediaCodec-native recovery path.
+     */
+    fun requestSyncFrame() {
+        syncFrameRequested = true
     }
 
     /**
@@ -77,18 +117,32 @@ class H264Encoder(
      * Runs until the coroutine is cancelled or input channel is closed.
      */
     suspend fun encodeLoop(inputChannel: Channel<YuvFrame>) = withContext(Dispatchers.IO) {
-        val encoder = codec ?: throw IllegalStateException("Encoder not started")
+        val encoder = synchronized(codecLock) { codec } ?: throw IllegalStateException("Encoder not started")
         val bufferInfo = MediaCodec.BufferInfo()
 
         try {
             while (coroutineContext.isActive) {
                 val frame = inputChannel.receiveCatching().getOrNull() ?: break
 
+                if (syncFrameRequested) {
+                    syncFrameRequested = false
+                    runCatching {
+                        encoder.setParameters(Bundle().apply {
+                            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                        })
+                    }.onFailure { Log.w(TAG, "Sync frame request unsupported", it) }
+                }
+
                 // Feed input
                 val inputIndex = encoder.dequeueInputBuffer(10_000) // 10ms timeout
                 if (inputIndex >= 0) {
                     val inputBuffer = encoder.getInputBuffer(inputIndex)!!
-                    val yuvData = convertToI420(frame, inputBuffer.capacity())
+                    val yuvData = convertToI420(frame)
+                    // Codec input buffers can be smaller than the raw frame for some
+                    // vendors; fail the stream explicitly instead of corrupting it.
+                    check(inputBuffer.capacity() >= yuvData.size) {
+                        "Encoder input buffer (${inputBuffer.capacity()}) < frame (${yuvData.size})"
+                    }
                     inputBuffer.clear()
                     inputBuffer.put(yuvData)
                     encoder.queueInputBuffer(
@@ -104,11 +158,13 @@ class H264Encoder(
         } catch (e: Exception) {
             if (coroutineContext.isActive) Log.e(TAG, "Encode loop error", e)
         } finally {
-            try {
-                encoder.stop()
-                encoder.release()
-            } catch (_: Exception) {}
-            codec = null
+            synchronized(codecLock) {
+                try {
+                    encoder.stop()
+                    encoder.release()
+                } catch (_: Exception) {}
+                if (codec === encoder) codec = null
+            }
             outputChannel.close()
             Log.i(TAG, "Encoder stopped")
         }
@@ -136,7 +192,13 @@ class H264Encoder(
                     isKeyFrame = isKeyFrame,
                     isConfig = isConfig,
                 )
-                outputChannel.trySend(encoded)
+                if (isConfig || isKeyFrame) {
+                    // Required references are never dropped: suspend until delivered.
+                    outputChannel.send(encoded)
+                } else if (!outputChannel.trySend(encoded).isSuccess) {
+                    // Delta frame dropped under congestion — schedule a real IDR.
+                    syncFrameRequested = true
+                }
             }
 
             encoder.releaseOutputBuffer(outputIndex, false)
@@ -144,9 +206,11 @@ class H264Encoder(
     }
 
     fun stop() {
-        try {
-            codec?.signalEndOfInputStream()
-        } catch (_: Exception) {}
+        synchronized(codecLock) {
+            try {
+                codec?.signalEndOfInputStream()
+            } catch (_: Exception) {}
+        }
     }
 
     /**
@@ -154,11 +218,13 @@ class H264Encoder(
      *
      * MediaCodec with COLOR_FormatYUV420Flexible typically wants I420 or NV12.
      * We produce I420: Y plane, then U plane, then V plane, all contiguous.
+     * Plane strides/pixel strides are honoured; the source geometry must be sane.
      */
     companion object {
-        fun convertToI420(frame: YuvFrame, bufferCapacity: Int): ByteArray {
+        fun convertToI420(frame: YuvFrame): ByteArray {
             val w = frame.width
             val h = frame.height
+            require(w > 0 && h > 0 && w % 2 == 0 && h % 2 == 0) { "Unsupported frame size ${w}x${h}" }
             val ySize = w * h
             val uvSize = (w / 2) * (h / 2)
             val totalSize = ySize + uvSize * 2
