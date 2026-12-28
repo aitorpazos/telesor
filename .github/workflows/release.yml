@@ -105,9 +105,7 @@ jobs:
             - Enable "Install from unknown sources" and install
 
             **Requirements:**
-            - Consumer device: Android 15+ (API 35)
-            - Provider device: Android 9+ (API 28)
-            - Shizuku installed on consumer device
+            - Both devices: Android 12 (API 31) or newer
           files: dist/*.apk
           draft: false
           prerelease: false
