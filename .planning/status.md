@@ -49,3 +49,9 @@ Branch: `fix/review-remediation` (baseline 8673707, v0.5.1). Protocol v2 — wir
 
 All work committed on `fix/review-remediation` in conventional-commit slices;
 nothing pushed or published.
+
+- `b913086` feat!: authenticate pairing with 256-bit OOB token (protocol v2)
+- `84e91d0` feat: service-owned streaming lifecycle and honest permission UX
+- `edb4ed1` fix: codec capability validation, async HCE, serialized decoder teardown
+- `855892e` build: enable BuildConfig generation and add lifecycle-service
+- `b30968c` docs: review remediation map, hardware acceptance checklist, status
