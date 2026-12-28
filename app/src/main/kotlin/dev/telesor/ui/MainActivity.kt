@@ -1,13 +1,20 @@
 package dev.telesor.ui
 
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
 import android.os.Bundle
+import android.os.IBinder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -17,7 +24,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import dev.telesor.TelesorApp
 import dev.telesor.data.DeviceRole
-import dev.telesor.net.ConnectionManager
+import dev.telesor.service.StreamingService
 import dev.telesor.ui.screens.ConnectionScreen
 import dev.telesor.ui.screens.PairingScreen
 import dev.telesor.ui.screens.PermissionGateScreen
@@ -28,26 +35,66 @@ import dev.telesor.util.PermissionHelper
 
 class MainActivity : ComponentActivity() {
 
-    private lateinit var connectionManager: ConnectionManager
+    private var serviceBound = false
+
+    private val serviceState = mutableStateOf<StreamingService?>(null)
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            serviceState.value = (binder as StreamingService.LocalBinder).service
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            serviceState.value = null
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        connectionManager = ConnectionManager(
-            context = this,
-            preferences = TelesorApp.instance.preferences,
-        )
+        // Start (so the session survives unbind) and bind (to read state / invoke actions).
+        startService(StreamingService.createIntent(this))
+        serviceBound = bindService(Intent(this, StreamingService::class.java), connection, Context.BIND_AUTO_CREATE)
 
         setContent {
             TelesorTheme {
-                TelesorNavigation(connectionManager)
+                val boundService by serviceState
+                val service = boundService
+                if (service == null) {
+                    Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
+                        Text(
+                            text = "Starting Telesor…",
+                            modifier = Modifier.padding(innerPadding),
+                        )
+                    }
+                } else {
+                    TelesorNavigation(service)
+                }
             }
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        serviceState.value?.attachActivity(this)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        serviceState.value?.attachActivity(this)
+    }
+
+    override fun onPause() {
+        serviceState.value?.detachActivity()
+        super.onPause()
+    }
+
     override fun onDestroy() {
-        connectionManager.destroy()
+        // Unbinding is not a disconnect: an active session keeps running in the service.
+        if (serviceBound) runCatching { unbindService(connection) }
+        serviceBound = false
+        serviceState.value = null
         super.onDestroy()
     }
 }
@@ -65,10 +112,10 @@ object Routes {
 }
 
 @Composable
-fun TelesorNavigation(connectionManager: ConnectionManager) {
+fun TelesorNavigation(service: StreamingService) {
     val navController = rememberNavController()
     val context = LocalContext.current
-    val connectionState by connectionManager.connectionState.collectAsState()
+    val connectionState by service.connectionManager.connectionState.collectAsState()
 
     Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
         NavHost(
@@ -80,8 +127,8 @@ fun TelesorNavigation(connectionManager: ConnectionManager) {
                 RoleSelectionScreen(
                     onRoleSelected = { role ->
                         val perms = when (role) {
-                            DeviceRole.PROVIDER -> PermissionHelper.PROVIDER_PERMISSIONS
-                            DeviceRole.CONSUMER -> PermissionHelper.CONSUMER_PERMISSIONS
+                            DeviceRole.PROVIDER -> PermissionHelper.providerPermissions(context)
+                            DeviceRole.CONSUMER -> PermissionHelper.consumerPermissions(context)
                         }
                         if (PermissionHelper.allGranted(context, perms)) {
                             navController.navigate(Routes.pairing(role.name))
@@ -112,7 +159,7 @@ fun TelesorNavigation(connectionManager: ConnectionManager) {
                 val roleName = backStackEntry.arguments?.getString("role") ?: "PROVIDER"
                 PairingScreen(
                     roleName = roleName,
-                    connectionManager = connectionManager,
+                    connectionManager = service.connectionManager,
                     onPaired = {
                         navController.navigate(Routes.connection(roleName)) {
                             popUpTo(Routes.ROLE_SELECTION)
@@ -124,14 +171,22 @@ fun TelesorNavigation(connectionManager: ConnectionManager) {
 
             composable(Routes.CONNECTION) { backStackEntry ->
                 val roleName = backStackEntry.arguments?.getString("role") ?: "PROVIDER"
-                val latencyMs by connectionManager.latencyMs.collectAsState()
+                val latencyMs by service.connectionManager.latencyMs.collectAsState()
 
                 ConnectionScreen(
                     roleName = roleName,
                     latencyMs = latencyMs,
                     connectionState = connectionState,
+                    cameraSessionManager = service.cameraSessionManager,
+                    nfcSessionManager = service.nfcSessionManager,
+                    onStartCamera = { useFront -> service.startCamera(useFront) },
+                    onStopCamera = { service.stopCamera() },
+                    onSurfaceAvailable = { surface -> service.setPreviewSurface(surface) },
+                    onSurfaceDestroyed = { service.setPreviewSurface(null) },
+                    onStartNfc = { service.startNfc() },
+                    onStopNfc = { service.stopNfc() },
                     onDisconnect = {
-                        connectionManager.disconnect()
+                        service.disconnect()
                         navController.navigate(Routes.ROLE_SELECTION) {
                             popUpTo(Routes.ROLE_SELECTION) { inclusive = true }
                         }
@@ -141,6 +196,7 @@ fun TelesorNavigation(connectionManager: ConnectionManager) {
 
             composable(Routes.SETTINGS) {
                 SettingsScreen(
+                    service = service,
                     onBack = { navController.popBackStack() },
                 )
             }

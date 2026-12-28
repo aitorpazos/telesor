@@ -1,6 +1,10 @@
 package dev.telesor.ui.screens
 
 import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -18,12 +22,12 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.Bluetooth
 import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.LocationOn
-import androidx.compose.material.icons.outlined.Nfc
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +45,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.app.ActivityCompat
 import dev.telesor.data.DeviceRole
 import dev.telesor.util.PermissionHelper
 
@@ -52,21 +57,29 @@ fun PermissionGateScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
+    val activity = context as? Activity
     val role = try { DeviceRole.valueOf(roleName) } catch (_: Exception) { DeviceRole.PROVIDER }
 
     val requiredPermissions = when (role) {
-        DeviceRole.PROVIDER -> PermissionHelper.PROVIDER_PERMISSIONS
-        DeviceRole.CONSUMER -> PermissionHelper.CONSUMER_PERMISSIONS
+        DeviceRole.PROVIDER -> PermissionHelper.providerPermissions(context)
+        DeviceRole.CONSUMER -> PermissionHelper.consumerPermissions(context)
     }
 
     var missingPermissions by remember {
         mutableStateOf(PermissionHelper.getMissingPermissions(context, requiredPermissions))
     }
 
+    // Permissions that were denied and are no longer askable (user picked
+    // "don't ask again"): the only honest path left is the app settings page.
+    var permanentlyDenied by remember { mutableStateOf(setOf<String>()) }
+
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         missingPermissions = PermissionHelper.getMissingPermissions(context, requiredPermissions)
+        permanentlyDenied = missingPermissions.filterTo(mutableSetOf()) { perm ->
+            activity != null && !ActivityCompat.shouldShowRequestPermissionRationale(activity, perm)
+        }
         if (missingPermissions.isEmpty()) {
             onAllGranted()
         }
@@ -110,36 +123,47 @@ fun PermissionGateScreen(
                 description = "Discover and pair with nearby devices",
             )
 
-            PermissionRow(
-                label = "Location",
-                icon = Icons.Outlined.LocationOn,
-                granted = PermissionHelper.allGranted(context, PermissionHelper.LOCATION_PERMISSIONS),
-                description = "Required for BLE scanning",
-            )
-
-            if (role == DeviceRole.PROVIDER) {
+            if (role == DeviceRole.PROVIDER && PermissionHelper.hasCamera(context)) {
                 PermissionRow(
                     label = "Camera",
                     icon = Icons.Outlined.CameraAlt,
                     granted = PermissionHelper.allGranted(context, PermissionHelper.CAMERA_PERMISSIONS),
                     description = "Stream camera to remote device",
                 )
+            }
 
+            if (PermissionHelper.OPTIONAL_PERMISSIONS.isNotEmpty()) {
                 PermissionRow(
-                    label = "NFC",
-                    icon = Icons.Outlined.Nfc,
-                    granted = PermissionHelper.allGranted(context, PermissionHelper.NFC_PERMISSIONS),
-                    description = "Read NFC tags for relay",
+                    label = "Notifications (optional)",
+                    icon = Icons.Outlined.Notifications,
+                    granted = PermissionHelper.allGranted(context, PermissionHelper.NOTIFICATION_PERMISSIONS),
+                    description = "Show the streaming status notification",
                 )
             }
 
-            if (PermissionHelper.NOTIFICATION_PERMISSIONS.isNotEmpty()) {
-                PermissionRow(
-                    label = "Notifications",
-                    icon = Icons.Outlined.Notifications,
-                    granted = PermissionHelper.allGranted(context, PermissionHelper.NOTIFICATION_PERMISSIONS),
-                    description = "Show streaming status notification",
+            Spacer(Modifier.height(16.dp))
+
+            if (permanentlyDenied.isNotEmpty()) {
+                Text(
+                    text = "Some permissions were permanently denied. Grant them from the app settings.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
                 )
+                Spacer(Modifier.height(8.dp))
+                FilledTonalButton(
+                    onClick = {
+                        context.startActivity(
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                                .setData(Uri.parse("package:${context.packageName}"))
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Outlined.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Open app settings")
+                }
+                Spacer(Modifier.height(8.dp))
             }
 
             Spacer(Modifier.weight(1f))

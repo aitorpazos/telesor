@@ -27,6 +27,7 @@
     <!-- Foreground service for streaming -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- Nearby/companion device (for virtual device creation) -->
@@ -77,10 +78,11 @@
                 android:resource="@xml/apdu_service" />
         </service>
 
-        <!-- Streaming foreground service -->
+        <!-- Streaming foreground service: owns the session across rotation.
+             camera type is promoted at runtime only while camera streaming is active. -->
         <service
             android:name=".service.StreamingService"
-            android:foregroundServiceType="connectedDevice"
+            android:foregroundServiceType="connectedDevice|camera"
             android:exported="false" />
 
     </application>

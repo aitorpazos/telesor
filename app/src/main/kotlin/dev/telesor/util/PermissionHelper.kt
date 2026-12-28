@@ -11,6 +11,14 @@ import androidx.core.content.ContextCompat
  *
  * All permissions are declared in AndroidManifest.xml.
  * This helper identifies which ones need runtime grants.
+ *
+ * Policy notes:
+ * - Location is NOT required: BLUETOOTH_SCAN is declared with
+ *   neverForLocation and minSdk is 31, so BLE discovery never needs it.
+ * - Notifications are requested opportunistically but never gate the flow:
+ *   a foreground service runs (with a silenced notification) without it.
+ * - Camera is only required on devices that actually have camera hardware.
+ * - NFC is an install-time permission and never appears in the runtime gate.
  */
 object PermissionHelper {
 
@@ -21,46 +29,35 @@ object PermissionHelper {
         Manifest.permission.BLUETOOTH_SCAN,
     )
 
-    /** Location (needed for BLE scanning on some OEMs). */
-    val LOCATION_PERMISSIONS = arrayOf(
-        Manifest.permission.ACCESS_COARSE_LOCATION,
-        Manifest.permission.ACCESS_FINE_LOCATION,
-    )
-
-    /** Camera (provider role). */
+    /** Camera (provider role, only when the device has a camera). */
     val CAMERA_PERMISSIONS = arrayOf(
         Manifest.permission.CAMERA,
     )
 
-    /** NFC (provider role). */
-    val NFC_PERMISSIONS = arrayOf(
-        Manifest.permission.NFC,
-    )
-
-    /** Notifications (foreground service notification). */
+    /** Notifications (foreground service notification) — optional. */
     val NOTIFICATION_PERMISSIONS = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         arrayOf(Manifest.permission.POST_NOTIFICATIONS)
     } else {
         emptyArray()
     }
 
-    /**
-     * All permissions needed for the provider role.
-     */
-    val PROVIDER_PERMISSIONS: Array<String>
-        get() = BLE_PERMISSIONS +
-                LOCATION_PERMISSIONS +
-                CAMERA_PERMISSIONS +
-                NFC_PERMISSIONS +
-                NOTIFICATION_PERMISSIONS
+    fun hasCamera(context: Context): Boolean =
+        context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_ANY)
 
     /**
-     * All permissions needed for the consumer role.
+     * Mandatory permissions for the provider role.
      */
-    val CONSUMER_PERMISSIONS: Array<String>
-        get() = BLE_PERMISSIONS +
-                LOCATION_PERMISSIONS +
-                NOTIFICATION_PERMISSIONS
+    fun providerPermissions(context: Context): Array<String> =
+        BLE_PERMISSIONS + if (hasCamera(context)) CAMERA_PERMISSIONS else emptyArray()
+
+    /**
+     * Mandatory permissions for the consumer role.
+     */
+    fun consumerPermissions(context: Context): Array<String> = BLE_PERMISSIONS
+
+    /** Optional permissions: requested opportunistically, never gate navigation. */
+    val OPTIONAL_PERMISSIONS: Array<String>
+        get() = NOTIFICATION_PERMISSIONS
 
     /**
      * Check which permissions from the given list are not yet granted.

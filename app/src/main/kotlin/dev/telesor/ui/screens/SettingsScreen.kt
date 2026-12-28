@@ -49,6 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.telesor.TelesorApp
 import dev.telesor.data.PairedDevice
+import dev.telesor.service.StreamingService
 import dev.telesor.util.BatteryOptimizationHelper
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -58,11 +59,13 @@ import java.util.Locale
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
+    service: StreamingService?,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val preferences = TelesorApp.instance.preferences
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
 
     val pairedDevices = remember { mutableStateListOf<PairedDevice>() }
     var isBatteryOptimized by remember { mutableStateOf(false) }
@@ -72,6 +75,18 @@ fun SettingsScreen(
         pairedDevices.clear()
         pairedDevices.addAll(preferences.getPairedDevices())
         isBatteryOptimized = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
+    }
+
+    // The battery exemption is granted in system settings; refresh the truthful
+    // state every time this screen becomes visible again.
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                isBatteryOptimized = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -193,8 +208,12 @@ fun SettingsScreen(
                         Spacer(Modifier.width(8.dp))
                         Switch(
                             checked = isBatteryOptimized,
-                            onCheckedChange = {
-                                if (!isBatteryOptimized) {
+                            onCheckedChange = { wantExempt ->
+                                if (wantExempt) {
+                                    BatteryOptimizationHelper.requestExemption(context)
+                                } else {
+                                    // Exemption can only be revoked in system settings;
+                                    // send the user there instead of pretending to toggle.
                                     BatteryOptimizationHelper.requestExemption(context)
                                 }
                             },
@@ -236,7 +255,7 @@ fun SettingsScreen(
                         Spacer(Modifier.width(12.dp))
                         Column {
                             Text(
-                                text = "Telesor v0.1.0",
+                                text = "Telesor v${dev.telesor.BuildConfig.VERSION_NAME}",
                                 style = MaterialTheme.typography.titleSmall,
                             )
                             Text(
@@ -275,8 +294,8 @@ fun SettingsScreen(
                                 style = MaterialTheme.typography.titleSmall,
                             )
                             Text(
-                                text = "All traffic is encrypted with AES-256-GCM.\n" +
-                                        "Keys are derived via ECDH + pairing code.",
+                                text = "All traffic is encrypted with AES-256-GCM. Pairing uses a " +
+                                        "256-bit out-of-band token; session keys are never persisted.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -300,6 +319,10 @@ fun SettingsScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
+                        // Forgetting an actively connected peer must disconnect it first.
+                        if (service?.connectionManager?.remoteDeviceId == device.id) {
+                            service?.disconnect()
+                        }
                         coroutineScope.launch {
                             preferences.removePairedDevice(device.id)
                             pairedDevices.removeAll { it.id == device.id }

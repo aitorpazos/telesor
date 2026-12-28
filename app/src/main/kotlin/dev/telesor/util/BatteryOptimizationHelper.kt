@@ -2,7 +2,6 @@ package dev.telesor.util
 
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
@@ -27,13 +26,13 @@ object BatteryOptimizationHelper {
     }
 
     /**
-     * Launch the system dialog to request battery optimization exemption.
+     * Launch the battery optimization settings screen.
      *
-     * This uses ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS which shows
-     * a simple yes/no dialog (no need to navigate through settings).
-     *
-     * Note: Google Play allows this for apps that perform background
-     * data transfer / streaming.
+     * Deliberately uses ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS (the list
+     * screen) instead of ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS: the
+     * direct-request dialog requires the REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+     * permission, which is not justified for this app and would burden store
+     * review. The user grants the exemption themselves from the list.
      */
     fun requestExemption(context: Context) {
         if (isIgnoringBatteryOptimizations(context)) {
@@ -42,22 +41,12 @@ object BatteryOptimizationHelper {
         }
 
         try {
-            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                data = Uri.parse("package:${context.packageName}")
+            val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to request battery optimization exemption", e)
-            // Fallback: open battery optimization settings
-            try {
-                val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(fallback)
-            } catch (_: Exception) {
-                Log.e(TAG, "Cannot open battery optimization settings")
-            }
+            Log.e(TAG, "Cannot open battery optimization settings", e)
         }
     }
 }

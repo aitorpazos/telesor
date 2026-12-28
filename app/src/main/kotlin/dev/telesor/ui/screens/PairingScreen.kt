@@ -162,7 +162,7 @@ fun PairingScreen(
             val server = BlePairingServer(
                 context = context,
                 sessionCrypto = sessionCrypto,
-                expectedPairingCode = pairingCode,
+                oobToken = pairingCode,
                 deviceId = deviceId,
                 wifiHost = wifiIp,
                 wifiPort = PROVIDER_TCP_PORT,
@@ -180,6 +180,7 @@ fun PairingScreen(
                         connectionManager.startAsProvider(
                             crypto = sessionCrypto,
                             port = PROVIDER_TCP_PORT,
+                            peerId = result.remoteDeviceId,
                         )
                         blePairingDone = true
                     }
@@ -277,7 +278,7 @@ fun PairingScreen(
                         selectedDevice = device
                     },
                     onSubmitCode = {
-                        if (enteredCode.length == 6 && selectedDevice != null) {
+                        if (SessionCrypto.validToken(enteredCode) && selectedDevice != null) {
                             pairingStatus = PairingStatus.Pairing
 
                             val bluetoothManager = context.getSystemService(
@@ -291,7 +292,7 @@ fun PairingScreen(
                             val client = BlePairingClient(
                                 context = context,
                                 sessionCrypto = sessionCrypto,
-                                pairingCode = enteredCode,
+                                oobToken = enteredCode,
                                 deviceId = deviceId,
                                 onPairingComplete = { result: PairingResult ->
                                     scope.launch(Dispatchers.Main) {
@@ -303,6 +304,7 @@ fun PairingScreen(
                                             crypto = sessionCrypto,
                                             host = result.wifiHost,
                                             port = result.wifiPort,
+                                            peerId = result.remoteDeviceId,
                                         )
                                         blePairingDone = true
                                     }
@@ -381,19 +383,27 @@ private fun ProviderPairingContent(
     Spacer(Modifier.height(24.dp))
 
     Text(
-        text = "Enter this code on the other device",
+        text = "Enter this pairing token on the other device",
         style = MaterialTheme.typography.titleMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
 
     Spacer(Modifier.height(16.dp))
 
-    // Big pairing code display
+    // Pairing token display: 256-bit OOB secret, transferred outside BLE.
     Text(
-        text = pairingCode.chunked(3).joinToString(" "),
-        style = MaterialTheme.typography.displayMedium.copy(
+        text = "Scan or type this token on the consumer. It never travels over Bluetooth.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+
+    Spacer(Modifier.height(16.dp))
+
+    Text(
+        text = pairingCode.chunked(8).joinToString(" "),
+        style = MaterialTheme.typography.titleLarge.copy(
             fontFamily = FontFamily.Monospace,
-            letterSpacing = 8.sp,
+            letterSpacing = 2.sp,
         ),
         fontWeight = FontWeight.Bold,
         color = MaterialTheme.colorScheme.primary,
@@ -556,7 +566,7 @@ private fun ConsumerPairingContent(
         Spacer(Modifier.height(24.dp))
 
         Text(
-            text = "Enter the 6-digit code shown on the provider",
+            text = "Enter the 64-character pairing token shown on the provider",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -566,26 +576,26 @@ private fun ConsumerPairingContent(
         OutlinedTextField(
             value = enteredCode,
             onValueChange = { value ->
-                // Only allow digits, max 6
-                val filtered = value.filter { it.isDigit() }.take(6)
+                // Only hex characters, max 64
+                val filtered = value.filter { it.isDigit() || it.lowercaseChar() in 'a'..'f' }.take(64)
                 onCodeChanged(filtered)
-                if (filtered.length == 6) {
+                if (SessionCrypto.validToken(filtered)) {
                     onSubmitCode()
                 }
             },
-            label = { Text("Pairing Code") },
-            placeholder = { Text("000 000") },
+            label = { Text("Pairing Token") },
+            placeholder = { Text("00000000 00000000 …") },
             singleLine = true,
             keyboardOptions = KeyboardOptions(
-                keyboardType = KeyboardType.Number,
+                keyboardType = KeyboardType.Ascii,
                 imeAction = ImeAction.Done,
             ),
             keyboardActions = KeyboardActions(
                 onDone = { onSubmitCode() },
             ),
-            textStyle = MaterialTheme.typography.headlineMedium.copy(
+            textStyle = MaterialTheme.typography.bodyLarge.copy(
                 fontFamily = FontFamily.Monospace,
-                letterSpacing = 4.sp,
+                letterSpacing = 1.sp,
                 textAlign = TextAlign.Center,
             ),
             modifier = Modifier.fillMaxWidth(),
@@ -594,7 +604,7 @@ private fun ConsumerPairingContent(
         if (pairingStatus is PairingStatus.Error) {
             Spacer(Modifier.height(12.dp))
             Text(
-                text = "Pairing failed. Check the code and try again.",
+                text = "Pairing failed. Check the token and try again.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
             )

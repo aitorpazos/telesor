@@ -63,9 +63,13 @@ fun ConnectionScreen(
     connectionState: ConnectionState = ConnectionState.CONNECTED,
     onDisconnect: () -> Unit,
     cameraSessionManager: CameraSessionManager? = null,
+    nfcSessionManager: NfcSessionManager? = null,
     onStartCamera: ((useFront: Boolean) -> Unit)? = null,
     onStopCamera: (() -> Unit)? = null,
     onSurfaceAvailable: ((Surface) -> Unit)? = null,
+    onSurfaceDestroyed: (() -> Unit)? = null,
+    onStartNfc: (() -> Unit)? = null,
+    onStopNfc: (() -> Unit)? = null,
 ) {
     val role = try { DeviceRole.valueOf(roleName) } catch (_: Exception) { DeviceRole.PROVIDER }
 
@@ -73,6 +77,8 @@ fun ConnectionScreen(
         ?: remember { mutableStateOf(CameraSessionState.IDLE) }
     val streamInfo by cameraSessionManager?.streamInfo?.collectAsState()
         ?: remember { mutableStateOf(null) }
+    val nfcState by nfcSessionManager?.state?.collectAsState()
+        ?: remember { mutableStateOf(NfcSessionState.IDLE) }
 
     val isStreaming = cameraState == CameraSessionState.STREAMING
     var useFrontCamera by remember { mutableStateOf(false) }
@@ -160,7 +166,9 @@ fun ConnectionScreen(
                     onSurfaceAvailable = { surface ->
                         onSurfaceAvailable?.invoke(surface)
                     },
-                    onSurfaceDestroyed = {},
+                    onSurfaceDestroyed = {
+                        onSurfaceDestroyed?.invoke()
+                    },
                 )
 
                 // Stream info overlay
@@ -231,12 +239,12 @@ fun ConnectionScreen(
 
         Spacer(Modifier.height(12.dp))
 
-        // NFC status card
-        FeatureStatusCard(
-            title = "NFC",
-            description = if (role == DeviceRole.PROVIDER) "Waiting for tag…" else "Relay ready",
-            icon = Icons.Outlined.Nfc,
-            isActive = false,
+        // NFC status card with real state and explicit consumer-side control
+        NfcStatusCard(
+            role = role,
+            nfcState = nfcState,
+            onStartNfc = { onStartNfc?.invoke() },
+            onStopNfc = { onStopNfc?.invoke() },
         )
 
         Spacer(Modifier.weight(1f))
@@ -344,6 +352,73 @@ private fun CameraControlCard(
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NfcStatusCard(
+    role: DeviceRole,
+    nfcState: NfcSessionState,
+    onStartNfc: () -> Unit,
+    onStopNfc: () -> Unit,
+) {
+    val isActive = nfcState != NfcSessionState.IDLE && nfcState != NfcSessionState.ERROR
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isActive) {
+                MaterialTheme.colorScheme.primaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant
+            },
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Nfc,
+                contentDescription = "NFC",
+                modifier = Modifier.size(32.dp),
+                tint = if (isActive) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+            Spacer(Modifier.width(16.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "NFC relay",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = when (nfcState) {
+                        NfcSessionState.IDLE ->
+                            if (role == DeviceRole.CONSUMER) "Relay off — start to share a tag" else "Idle"
+                        NfcSessionState.STARTING -> "Starting…"
+                        NfcSessionState.WAITING_FOR_TAG -> "Waiting for tag…"
+                        NfcSessionState.TAG_CONNECTED -> "Tag connected"
+                        NfcSessionState.STOPPING -> "Stopping…"
+                        NfcSessionState.ERROR -> "NFC unavailable on this device"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (role == DeviceRole.CONSUMER) {
+                FilledTonalButton(
+                    onClick = if (isActive) onStopNfc else onStartNfc,
+                    enabled = nfcState != NfcSessionState.STARTING && nfcState != NfcSessionState.STOPPING,
+                ) {
+                    Text(if (isActive) "Stop" else "Start")
                 }
             }
         }
