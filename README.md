@@ -8,59 +8,53 @@ You have an Android device with no camera and no NFC reader, but your phone has 
 
 ## The Solution
 
-Telesor creates a **virtual camera** and **NFC relay** on the target device, powered by your phone's real hardware. Apps on the target device see the virtual camera as a real camera — video calls, QR scanners, everything works transparently.
+Telesor streams your phone's camera to the target device with an **in-app low-latency preview**, and relays NFC APDUs when a real reader is available. Two capabilities remain **open platform gaps** and are not claimed as working:
+
+- **System-wide virtual camera** (all apps see it as a real camera) — requires signature-level platform integration; the in-app preview is the supported path.
+- **Virtual NFC reader** (apps on an NFC-less device see a tag) — HCE emulates a *card* for an external physical reader; it does not create a reader.
 
 ## Architecture
 
 ```
 Phone (Provider)                    Target Device (Consumer)
 ┌─────────────────────┐             ┌──────────────────────────┐
-│  Telesor App        │             │  Telesor App + Shizuku   │
+│  Telesor App        │             │  Telesor App             │
 │                     │             │                          │
-│  • CameraX capture  │◄──WiFi────►│  • VirtualDeviceManager  │
-│  • H.264 encoding   │  encrypted │  • VirtualCamera (API 35)│
-│  • NFC reader       │  AES-256   │  • HostApduService (NFC) │
+│  • CameraX capture  │◄──WiFi────►│  • H.264 decode          │
+│  • H.264 encoding   │  encrypted │  • In-app preview        │
+│  • NFC reader       │  AES-256   │  • HostApduService (HCE, │
+│                     │            │    needs external reader)│
 └─────────────────────┘             └──────────────────────────┘
 ```
 
 ## Features
 
-- 📷 **Camera Streaming** — H.264 low-latency video from phone to target device
-- 📱 **Virtual Camera** — Appears as a real camera to all apps (Android 15+, via Shizuku)
-- 🔐 **NFC Relay** — APDU forwarding for FIDO2/passkey and ISO-DEP protocols
-- 🔒 **End-to-End Encryption** — ECDH key exchange + AES-256-GCM on all traffic
-- 📡 **BLE Discovery** — Automatic device discovery, 6-digit pairing code
-- 🔄 **Auto-Reconnect** — Exponential backoff reconnection on connection loss
-- 🔋 **Battery Optimization** — Foreground service with battery exemption support
-- ⚙️ **Settings** — Paired device management, battery controls
+- 📷 **Camera Streaming** — H.264 low-latency video from phone to target device, rendered in Telesor's own preview
+- 🔐 **NFC Relay** — APDU forwarding for an external reader touching the consumer (requires real NFC+HCE on the consumer)
+- 🔒 **End-to-End Encryption** — ECDH + AES-256-GCM with sequence-numbered, replay-protected records and directional keys
+- 📡 **BLE Discovery** — Automatic device discovery; pairing authenticates with a 256-bit out-of-band token (QR/manual copy)
+- 🔄 **Auto-Reconnect** — Exponential backoff reconnection with fresh transport keys per reconnect
+- 🔋 **Battery Optimization** — Foreground service (`connectedDevice|camera`) with battery exemption support
+- ⚙️ **Settings** — Paired-device history, battery controls
 
 ## Requirements
 
+**Both roles: Android 12 (API 31) or newer.**
+
 ### Provider (phone with camera + NFC)
-- Android 9+ (API 28)
 - Camera
 - NFC (for relay feature)
 - Bluetooth LE
 - WiFi
 
-### Consumer (target device without camera)
-- **Android 15+ (API 35)** — Required for VirtualCamera API
-- [Shizuku](https://shizuku.rikka.app/) — Required for `CREATE_VIRTUAL_DEVICE` permission
+### Consumer (target device)
 - Bluetooth LE
 - WiFi
+- NFC + HCE (only for the NFC relay feature)
 
 ## Setup
 
-### 1. Install Shizuku on the consumer device
-
-```bash
-# Via ADB (one-time setup)
-adb shell sh /storage/emulated/0/Android/data/moe.shizuku.privileged.api/start.sh
-```
-
-Or install Shizuku from [Google Play](https://play.google.com/store/apps/details?id=moe.shizuku.privileged.api) and start it via wireless debugging.
-
-### 2. Build and install Telesor
+### 1. Build and install Telesor
 
 ```bash
 ./gradlew assembleDebug
@@ -69,13 +63,13 @@ adb install app/build/outputs/apk/debug/app-debug.apk
 
 > **Note:** If the gradle wrapper jar is missing, run `gradle wrapper` first with Gradle 8.11+ installed, or download it from the [Gradle distributions](https://services.gradle.org/distributions/).
 
-### 3. Pair devices
+### 2. Pair devices
 
 1. Open Telesor on both devices
 2. Select **Provider** on the phone, **Consumer** on the target device
 3. Grant requested permissions
-4. Enter the 6-digit pairing code shown on the provider
-5. Devices connect automatically over WiFi
+4. Transfer the 256-bit pairing token from the provider to the consumer (QR or manual copy) — it is never sent over Bluetooth
+5. Devices connect automatically over WiFi after mutual authentication
 
 ## How It Works
 
@@ -84,26 +78,26 @@ adb install app/build/outputs/apk/debug/app-debug.apk
 Provider                              Consumer
    │  BLE advertise (TLSR magic)  ←──── BLE scan
    │  GATT server ready           ────→ GATT connect
-   │                              ←──── Write: "CODE|PUBKEY|DEVICE_ID"
-   │  Validate code
-   │  Derive session key (ECDH+code)   Derive session key
-   │  Read: provider pubkey       ────→
-   │  Read: WiFi IP:port          ────→
+   │                              ────→ 256-bit token via QR/manual (out of band)
+   │  Offer (pubkey + proofs)     ←────→ Answer + mutual proof confirmation
+   │  (identities, roles, transcript bound; token never on BLE)
+   │  HKDF directional keys       ────→ HKDF directional keys
+   │  Read: WiFi IP:port          ────→   (only after validation)
    │                              ←──── TCP connect (encrypted)
-   │  Hello exchange              ←───→ Hello exchange
+   │  Authenticated Hello         ←───→ Authenticated Hello
    ✅ Connected                         ✅ Connected
 ```
 
 ### Camera Pipeline
 ```
 CameraX → YUV_420_888 → I420 → MediaCodec H.264 → AES-256-GCM → TCP
-TCP → AES-256-GCM → MediaCodec decode → Surface → VirtualCamera (API 35)
+TCP → AES-256-GCM → MediaCodec decode → Surface → in-app preview
 ```
 
-### NFC Relay
+### NFC Relay (requires external physical reader)
 ```
 External NFC reader → touches consumer device
-→ HostApduService receives APDU
+→ HostApduService receives APDU (async, main thread never blocked)
 → Encrypted relay to provider
 → Provider: IsoDep.transceive() on physical tag
 → Response relayed back
@@ -165,26 +159,28 @@ app/src/main/kotlin/dev/telesor/
 - **UI:** Jetpack Compose + Material 3
 - **Camera:** CameraX
 - **Video:** MediaCodec H.264 (hardware)
-- **Crypto:** ECDH (secp256r1) + AES-256-GCM
+- **Crypto:** ECDH (secp256r1) + AES-256-GCM + HKDF (directional keys)
 - **Transport:** BLE (discovery) + TCP (data)
-- **Virtual Camera:** VirtualDeviceManager (Android 15)
 - **NFC:** HostApduService (HCE) + IsoDep
-- **Permissions:** Shizuku (for @SystemApi access)
 - **Build:** Gradle 8.11 + AGP 8.7
 
 ## Security
 
 - All traffic is encrypted with AES-256-GCM
-- Session keys are derived from ECDH + 6-digit pairing code (HKDF-like)
-- Ephemeral key pairs per session
-- Pairing code prevents MITM during key exchange
-- No data stored on disk except paired device public keys
+- Pairing authenticates with a 256-bit out-of-band token; the token never crosses the BLE link
+- Handshake proofs bind device identities, roles and the transcript (substituted keys or wrong tokens are rejected)
+- Session keys derive via HKDF with directional separation; every TCP reconnect derives fresh transport keys
+- AEAD records carry sequence numbers with tag/length/version bound as associated data (replay and tamper rejected)
+- Ephemeral key pairs per session; no long-term keys are stored
+- Paired-device list is connection history, not durable trust — every new user session requires pairing
 
 ## Known Limitations
 
-- **VirtualCamera requires Shizuku** — The `CREATE_VIRTUAL_DEVICE` permission is `@SystemApi` with `signature|privileged` protection. Shizuku (running as shell UID) may or may not be able to grant this depending on the OEM's framework. This needs testing on real devices.
+- **No system-wide virtual camera** — Creating a virtual camera visible to other apps requires signature-level platform integration (valid Companion Device Manager association + `POLICY_TYPE_CAMERA` + `CREATE_VIRTUAL_DEVICE`). Shizuku cannot grant this to a normal app. Telesor's supported camera path is its own in-app preview. The experimental backend is disabled and states this honestly rather than pretending.
+- **NFC relay needs an external reader** — HCE makes the consumer emulate a *card*; an external physical NFC reader must tap the consumer. Apps on an NFC-less consumer cannot see a virtual tag.
 - **NFC relay latency** — APDU round-trip over WiFi adds ~10-50ms. Most protocols tolerate this, but time-critical ones may not.
 - **Single camera stream** — Currently supports one camera direction at a time (front or back).
+- **Hardware validation pending** — Encoder color fidelity across codec vendors, real-device GATT flows, and background-streaming policy are verified per `docs/HARDWARE-ACCEPTANCE.md`.
 
 ## ⚠️ Disclaimer
 
