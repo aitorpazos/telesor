@@ -7,6 +7,9 @@ import kotlinx.serialization.Serializable
  * Each message is length-prefixed (4-byte big-endian) + JSON payload,
  * except for FRAME_DATA which is length-prefixed + raw bytes.
  */
+/** Protocol version. v2: authenticated Hello with role binding, fresh transport keys per connection. */
+const val PROTOCOL_VERSION = 2
+
 @Serializable
 sealed interface TelesorPacket {
 
@@ -16,7 +19,8 @@ sealed interface TelesorPacket {
         val deviceId: String,
         val deviceName: String,
         val capabilities: DeviceCapabilities,
-        val protocolVersion: Int = 1,
+        val role: String,
+        val protocolVersion: Int = PROTOCOL_VERSION,
     ) : TelesorPacket
 
     /** Consumer requests a camera stream. */

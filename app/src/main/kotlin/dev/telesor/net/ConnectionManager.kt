@@ -1,378 +1,159 @@
 package dev.telesor.net
 
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
-import android.util.Log
+import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.nfc.NfcAdapter
 import dev.telesor.crypto.SessionCrypto
-import dev.telesor.data.ConnectionState
-import dev.telesor.data.DeviceRole
-import dev.telesor.data.PairedDevice
-import dev.telesor.data.TelesorPacket
-import dev.telesor.data.TelesorPreferences
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
+import dev.telesor.data.*
+import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.serialization.json.Json
 
-private const val TAG = "ConnectionManager"
-
-/**
- * Manages the full lifecycle of a Telesor connection:
- *   - BLE discovery & pairing
- *   - WiFi TCP channel establishment
- *   - Keepalive (Ping/Pong)
- *   - Auto-reconnect on disconnect
- *   - Graceful shutdown
- *
- * This is the single source of truth for connection state.
- * UI observes [connectionState] and [channel] to drive the screens.
+/** Service-owned connection. All public methods/callbacks run on Main.
+ * A single sequential job owns each session; old generations cannot close new sockets.
  */
-class ConnectionManager(
-    private val context: Context,
-    private val preferences: TelesorPreferences,
-) {
-    private var scope: CoroutineScope? = null
-    private var keepaliveJob: Job? = null
-    private var readLoopJob: Job? = null
-    private var reconnectJob: Job? = null
-
+class ConnectionManager(private val context: Context, private val preferences: TelesorPreferences) {
+    private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
+    private var sessionJob: Job? = null
+    private var generation = 0L
     private var _channel: TelesorChannel? = null
     val channel: TelesorChannel? get() = _channel
-
-    private var currentRole: DeviceRole? = null
-    private var currentCrypto: SessionCrypto? = null
-    private var remoteHost: String? = null
-    private var remotePort: Int = 0
-    private var listeningPort: Int = 0
-
+    var role: DeviceRole? = null
+        private set
+    var remoteDeviceId: String? = null
+        private set
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     val connectionState: StateFlow<ConnectionState> = _connectionState
-
     private val _latencyMs = MutableStateFlow(-1L)
     val latencyMs: StateFlow<Long> = _latencyMs
-
-    /** Callback for incoming control packets. Set by the service/activity. */
+    val remoteCapabilities = MutableStateFlow(DeviceCapabilities())
+    val error = MutableStateFlow<String?>(null)
     var onPacketReceived: ((TelesorPacket) -> Unit)? = null
-
-    /** Callback when connection is fully established (after Hello exchange). */
-    var onConnected: (() -> Unit)? = null
-
-    /** Callback when connection is lost (before reconnect attempt). */
+    var onConnected: ((TelesorChannel, DeviceRole) -> Unit)? = null
     var onDisconnected: (() -> Unit)? = null
 
-    // ─── Reconnect config ──────────────────────────────────────────────
+    fun startAsProvider(crypto: SessionCrypto, port: Int, peerId: String) =
+        start(crypto, DeviceRole.PROVIDER, null, port, peerId)
+    fun startAsConsumer(crypto: SessionCrypto, host: String, port: Int, peerId: String) =
+        start(crypto, DeviceRole.CONSUMER, host, port, peerId)
 
-    private var reconnectEnabled = true
-    private var reconnectAttempt = 0
-    private val maxReconnectAttempts = 10
-
-    private fun reconnectDelayMs(): Long {
-        // Exponential backoff: 1s, 2s, 4s, 8s, 16s, 30s max
-        val base = 1000L * (1L shl reconnectAttempt.coerceAtMost(5))
-        return base.coerceAtMost(30_000L)
-    }
-
-    // ─── Public API ────────────────────────────────────────────────────
-
-    /**
-     * Start a connection as provider (listen for incoming TCP).
-     * Called after BLE pairing completes.
-     */
-    fun startAsProvider(
-        crypto: SessionCrypto,
-        port: Int,
-    ) {
-        currentRole = DeviceRole.PROVIDER
-        currentCrypto = crypto
-        listeningPort = port
-        reconnectAttempt = 0
-
-        val connectionScope = CoroutineScope(Dispatchers.IO + Job())
-        scope = connectionScope
-
-        connectionScope.launch {
-            try {
+    private fun start(crypto: SessionCrypto, newRole: DeviceRole, host: String?, port: Int, peerId: String) {
+        require(peerId.isNotBlank() && crypto.hasSessionKey())
+        disconnect()
+        role = newRole
+        remoteDeviceId = peerId
+        error.value = null
+        val epoch = generation
+        sessionJob = scope.launch {
+            var failures = 0
+            while (isActive && generation == epoch) {
                 _connectionState.value = ConnectionState.UPGRADING_TO_WIFI
                 val ch = TelesorChannel(crypto)
-                val boundPort = ch.listen(port)
-                listeningPort = boundPort
-                _channel = ch
-                onChannelEstablished(ch)
-            } catch (e: Exception) {
-                Log.e(TAG, "Provider listen failed", e)
-                _connectionState.value = ConnectionState.ERROR
-                scheduleReconnect()
-            }
-        }
-    }
-
-    /**
-     * Start a connection as consumer (connect to provider's TCP).
-     * Called after BLE pairing completes.
-     */
-    fun startAsConsumer(
-        crypto: SessionCrypto,
-        host: String,
-        port: Int,
-    ) {
-        currentRole = DeviceRole.CONSUMER
-        currentCrypto = crypto
-        remoteHost = host
-        remotePort = port
-        reconnectAttempt = 0
-
-        val connectionScope = CoroutineScope(Dispatchers.IO + Job())
-        scope = connectionScope
-
-        connectionScope.launch {
-            _connectionState.value = ConnectionState.UPGRADING_TO_WIFI
-
-            // The provider's TCP server may not be listening yet (race between
-            // BLE pairing completion and TCP bind). Retry a few times with
-            // increasing delays to give the provider time to start.
-            var lastError: Exception? = null
-            for (attempt in 0 until INITIAL_CONNECT_RETRIES) {
+                _channel = ch // reachable by teardown BEFORE accept/connect blocks
                 try {
-                    if (attempt > 0) {
-                        val backoff = INITIAL_CONNECT_DELAY_MS * (1L shl (attempt - 1).coerceAtMost(3))
-                        Log.i(TAG, "Consumer connect attempt ${attempt + 1}, waiting ${backoff}ms")
-                        delay(backoff)
+                    if (newRole == DeviceRole.PROVIDER) ch.listen(port) else ch.connect(checkNotNull(host), port)
+                    val hello = withTimeout(5_000) {
+                        ch.establishCrypto()
+                        ch.send(TelesorPacket.Hello(preferences.getDeviceId(), android.os.Build.MODEL,
+                            detectCapabilities(context), role = newRole.name))
+                        val packet = ch.readPacket()
+                        require(packet is TelesorPacket.Hello) { "Missing Hello" }
+                        require(packet.protocolVersion == PROTOCOL_VERSION && packet.deviceId == peerId &&
+                            packet.role != newRole.name && packet.role in DeviceRole.entries.map { it.name }) {
+                            "Peer identity, role or protocol mismatch"
+                        }
+                        packet
                     }
-                    val ch = TelesorChannel(crypto)
-                    ch.connect(host, port)
-                    _channel = ch
-                    onChannelEstablished(ch)
-                    return@launch
+                    ensureActive()
+                    ch.handshakeComplete()
+                    remoteCapabilities.value = hello.capabilities
+                    // History only: these ephemeral keys are NOT a durable trust credential.
+                    preferences.savePairedDevice(PairedDevice(peerId, hello.deviceName.take(128), "", System.currentTimeMillis()))
+                    preferences.setRole(newRole)
+                    onConnected?.invoke(ch, newRole)
+                    _connectionState.value = ConnectionState.CONNECTED
+                    failures = 0
+                    error.value = null
+                    runConnected(ch)
+                    error("Connection ended")
+                } catch (e: CancellationException) { throw e
                 } catch (e: Exception) {
-                    lastError = e
-                    Log.w(TAG, "Consumer connect attempt ${attempt + 1} failed: ${e.message}")
+                    error.value = e.message ?: "Connection failed"
+                    failures++
+                } finally {
+                    ch.close()
+                    if (_channel === ch && generation == epoch) {
+                        _channel = null
+                        onDisconnected?.invoke()
+                        _latencyMs.value = -1
+                    }
                 }
-            }
-
-            Log.e(TAG, "Consumer connect failed after $INITIAL_CONNECT_RETRIES attempts", lastError)
-            _connectionState.value = ConnectionState.ERROR
-            scheduleReconnect()
-        }
-    }
-
-    /**
-     * Graceful disconnect. Sends Bye and tears everything down.
-     * Does NOT auto-reconnect.
-     */
-    fun disconnect() {
-        reconnectEnabled = false
-        reconnectJob?.cancel()
-        reconnectJob = null
-
-        scope?.launch(Dispatchers.IO) {
-            try {
-                _channel?.send(TelesorPacket.Bye)
-            } catch (_: Exception) {}
-            teardown()
-        } ?: teardown()
-    }
-
-    /**
-     * Full cleanup. Called on service destroy.
-     */
-    fun destroy() {
-        reconnectEnabled = false
-        reconnectJob?.cancel()
-        teardown()
-    }
-
-    // ─── Internal ──────────────────────────────────────────────────────
-
-    private fun onChannelEstablished(ch: TelesorChannel) {
-        _connectionState.value = ConnectionState.CONNECTED
-        reconnectAttempt = 0
-
-        // Start read loop
-        readLoopJob = scope?.launch {
-            try {
-                // Launch the channel read loop in background
-                launch { ch.readLoop() }
-
-                // Dispatch incoming packets
-                for (packet in ch.incomingPackets) {
-                    handlePacket(packet)
-                }
-            } catch (e: Exception) {
-                if (scope?.isActive == true) {
-                    Log.e(TAG, "Read loop terminated", e)
-                }
-            } finally {
-                handleConnectionLost()
-            }
-        }
-
-        // Start keepalive
-        startKeepalive(ch)
-
-        // Send Hello
-        scope?.launch(Dispatchers.IO) {
-            try {
-                val deviceId = preferences.getDeviceId()
-                val caps = dev.telesor.data.DeviceCapabilities(
-                    hasCamera = currentRole == DeviceRole.PROVIDER,
-                    hasFrontCamera = currentRole == DeviceRole.PROVIDER,
-                    hasBackCamera = currentRole == DeviceRole.PROVIDER,
-                    hasNfc = currentRole == DeviceRole.PROVIDER,
-                )
-                ch.send(
-                    TelesorPacket.Hello(
-                        deviceId = deviceId,
-                        deviceName = android.os.Build.MODEL,
-                        capabilities = caps,
-                    )
-                )
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to send Hello", e)
-            }
-        }
-
-        onConnected?.invoke()
-        Log.i(TAG, "Connection established as ${currentRole?.name}")
-    }
-
-    private fun handlePacket(packet: TelesorPacket) {
-        when (packet) {
-            is TelesorPacket.Ping -> {
-                scope?.launch(Dispatchers.IO) {
-                    try {
-                        _channel?.send(TelesorPacket.Pong(echoTimestamp = packet.timestamp))
-                    } catch (_: Exception) {}
-                }
-            }
-            is TelesorPacket.Pong -> {
-                val rtt = System.currentTimeMillis() - packet.echoTimestamp
-                _latencyMs.value = rtt
-            }
-            is TelesorPacket.Bye -> {
-                Log.i(TAG, "Remote sent Bye — disconnecting")
-                reconnectEnabled = false
-                teardown()
-            }
-            else -> {
-                // Forward to registered handler (camera, NFC, etc.)
-                onPacketReceived?.invoke(packet)
-            }
-        }
-    }
-
-    private fun startKeepalive(ch: TelesorChannel) {
-        keepaliveJob?.cancel()
-        keepaliveJob = scope?.launch(Dispatchers.IO) {
-            while (isActive) {
-                delay(KEEPALIVE_INTERVAL_MS)
-                try {
-                    ch.send(TelesorPacket.Ping(timestamp = System.currentTimeMillis()))
-                } catch (e: Exception) {
-                    Log.w(TAG, "Keepalive ping failed", e)
+                if (newRole == DeviceRole.CONSUMER && failures >= 10) {
+                    _connectionState.value = ConnectionState.ERROR
                     break
                 }
+                delay((500L shl failures.coerceAtMost(5)).coerceAtMost(15_000))
             }
         }
     }
 
-    private fun handleConnectionLost() {
-        Log.w(TAG, "Connection lost")
-        _connectionState.value = ConnectionState.DISCONNECTED
-        _latencyMs.value = -1L
+    private suspend fun runConnected(ch: TelesorChannel) = coroutineScope {
+        var pending: CompletableDeferred<Unit>? = null
+        var timestamp = 0L
+        launch { ch.readLoop() }
+        launch {
+            while (isActive) {
+                delay(5_000)
+                val pong = CompletableDeferred<Unit>()
+                pending = pong
+                timestamp = System.nanoTime() / 1_000_000
+                withTimeout(15_000) {
+                    ch.send(TelesorPacket.Ping(timestamp))
+                    pong.await()
+                }
+            }
+        }
+        for (packet in ch.incomingPackets) {
+            when (packet) {
+                is TelesorPacket.Ping -> ch.send(TelesorPacket.Pong(packet.timestamp))
+                is TelesorPacket.Pong -> if (packet.echoTimestamp == timestamp && pending?.isCompleted == false) {
+                    _latencyMs.value = (System.nanoTime() / 1_000_000 - timestamp).coerceAtLeast(0)
+                    pending?.complete(Unit)
+                }
+                TelesorPacket.Bye -> { disconnect(); return@coroutineScope }
+                is TelesorPacket.Hello -> error("Duplicate Hello")
+                else -> onPacketReceived?.invoke(packet)
+            }
+        }
+        throw java.io.EOFException("Peer disconnected")
+    }
+
+    /** Immediate closure also interrupts any pending accept/read/write. New starts reset recovery. */
+    fun disconnect() {
+        generation++
+        _channel?.close(); _channel = null
+        sessionJob?.cancel(); sessionJob = null
         onDisconnected?.invoke()
-
-        keepaliveJob?.cancel()
-        keepaliveJob = null
-        readLoopJob = null
-        _channel?.close()
-        _channel = null
-
-        if (reconnectEnabled) {
-            scheduleReconnect()
-        }
-    }
-
-    private fun scheduleReconnect() {
-        if (!reconnectEnabled) return
-        if (reconnectAttempt >= maxReconnectAttempts) {
-            Log.e(TAG, "Max reconnect attempts ($maxReconnectAttempts) reached")
-            _connectionState.value = ConnectionState.ERROR
-            return
-        }
-
-        val delayMs = reconnectDelayMs()
-        reconnectAttempt++
-        Log.i(TAG, "Reconnect attempt $reconnectAttempt in ${delayMs}ms")
-
-        reconnectJob = scope?.launch(Dispatchers.IO) {
-            delay(delayMs)
-            if (!isActive) return@launch
-
-            val crypto = currentCrypto ?: return@launch
-            val role = currentRole ?: return@launch
-
-            try {
-                _connectionState.value = ConnectionState.UPGRADING_TO_WIFI
-                val ch = TelesorChannel(crypto)
-
-                when (role) {
-                    DeviceRole.PROVIDER -> {
-                        ch.listen(listeningPort)
-                    }
-                    DeviceRole.CONSUMER -> {
-                        val host = remoteHost ?: return@launch
-                        ch.connect(host, remotePort)
-                    }
-                }
-
-                _channel = ch
-                onChannelEstablished(ch)
-            } catch (e: Exception) {
-                Log.e(TAG, "Reconnect attempt $reconnectAttempt failed", e)
-                if (reconnectEnabled && isActive) {
-                    scheduleReconnect()
-                }
-            }
-        }
-    }
-
-    private fun teardown() {
-        keepaliveJob?.cancel()
-        keepaliveJob = null
-        readLoopJob?.cancel()
-        readLoopJob = null
-        reconnectJob?.cancel()
-        reconnectJob = null
-
-        _channel?.close()
-        _channel = null
-
-        scope?.cancel()
-        scope = null
-
         _connectionState.value = ConnectionState.DISCONNECTED
-        _latencyMs.value = -1L
-
-        Log.i(TAG, "Connection torn down")
+        _latencyMs.value = -1
+        remoteCapabilities.value = DeviceCapabilities()
+        remoteDeviceId = null
     }
+    fun destroy() { disconnect(); scope.cancel() }
 
     companion object {
-        /** Keepalive ping interval. */
-        private const val KEEPALIVE_INTERVAL_MS = 10_000L
-
-        /** Number of TCP connect retries before falling back to reconnect logic. */
-        private const val INITIAL_CONNECT_RETRIES = 6
-
-        /** Base delay between initial connect retries (doubles each attempt). */
-        private const val INITIAL_CONNECT_DELAY_MS = 500L
+        fun detectCapabilities(context: Context): DeviceCapabilities {
+            val facings = runCatching {
+                val cm = context.getSystemService(CameraManager::class.java)
+                cm.cameraIdList.map { cm.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) }
+            }.getOrDefault(emptyList())
+            val nfc = NfcAdapter.getDefaultAdapter(context)?.isEnabled == true
+            return DeviceCapabilities(facings.isNotEmpty(),
+                facings.contains(CameraCharacteristics.LENS_FACING_FRONT),
+                facings.contains(CameraCharacteristics.LENS_FACING_BACK), nfc,
+                hasHce = nfc && context.packageManager.hasSystemFeature(PackageManager.FEATURE_NFC_HOST_CARD_EMULATION))
+        }
     }
 }

@@ -38,4 +38,5 @@ data class DeviceCapabilities(
     val hasFrontCamera: Boolean = false,
     val hasBackCamera: Boolean = false,
     val hasNfc: Boolean = false,
+    val hasHce: Boolean = false,
 )

@@ -23,7 +23,8 @@ class ProtocolTest {
                 hasBackCamera = true,
                 hasNfc = true,
             ),
-            protocolVersion = 1,
+            role = "PROVIDER",
+            protocolVersion = PROTOCOL_VERSION,
         )
 
         val jsonStr = json.encodeToString<TelesorPacket>(hello)

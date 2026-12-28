@@ -25,24 +25,31 @@ data class PairingResult(
 )
 
 /**
- * GATT server that handles the pairing handshake.
+ * GATT server that handles the authenticated pairing handshake (protocol v2).
+ *
+ * The 256-bit pairing token is transferred out of band (shown on the provider
+ * screen, entered on the consumer) and NEVER travels over BLE.
  *
  * The provider side:
  * 1. Starts GATT server with pairing characteristics
- * 2. Consumer connects and writes pairing code + its public key to CHAR_PAIRING
- * 3. Provider validates code, writes its own public key to CHAR_PUBKEY
- * 4. Provider writes WiFi connection info to CHAR_WIFI_INFO
- * 5. Both sides derive session key from ECDH + pairing code
+ * 2. Consumer reads CHAR_IDENTITY (plain device id) and CHAR_PUBKEY, which
+ *    returns the provider's authenticated offer `id|pubkey|proof(token)`
+ * 3. Consumer writes its authenticated answer `id|pubkey|proof(token, provider…)`
+ *    to CHAR_PAIRING (fragmented with [PairingChunks] when needed)
+ * 4. Provider verifies the proof against its own identity — an active attacker
+ *    without the token cannot produce it — and derives the session key from
+ *    ECDH(consumer pubkey) + token
+ * 5. Provider writes WiFi connection info to CHAR_WIFI_INFO
+ * 6. Mutual key confirmation happens later via the encrypted TCP Hello
  *
- * NOTE: The pairing payload (~140 bytes) exceeds the default BLE ATT MTU (20 bytes).
- * Even after MTU negotiation, Android may use "prepared writes" (preparedWrite=true)
- * which deliver data in chunks. This server buffers those chunks and processes
- * the full payload in onExecuteWrite().
+ * GATT robustness: prepared (long) writes are validated for offset/overlap and
+ * bounded size, per-device state is used, failed attempts are limited, and the
+ * pairing window expires. GATT_SUCCESS is only acknowledged after validation.
  */
 class BlePairingServer(
     private val context: Context,
     private val sessionCrypto: SessionCrypto,
-    private val expectedPairingCode: String,
+    private val oobToken: String,
     private val deviceId: String,
     private val wifiHost: String,
     private val wifiPort: Int,
@@ -53,6 +60,13 @@ class BlePairingServer(
         context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
 
     private var gattServer: BluetoothGattServer? = null
+    private var completed = false
+    private var failed = false
+    private var failedAttempts = 0
+    private val startedAtMs = System.currentTimeMillis()
+
+    private fun expired(): Boolean = System.currentTimeMillis() - startedAtMs > PAIRING_WINDOW_MS
+    private fun lockedOut(): Boolean = failedAttempts >= MAX_ATTEMPTS
 
     @SuppressLint("MissingPermission")
     fun start() {
@@ -74,7 +88,7 @@ class BlePairingServer(
                     BluetoothGattCharacteristic.PERMISSION_READ,
                 )
             )
-            // Pairing: writable, consumer sends code + pubkey
+            // Pairing: writable, consumer sends its authenticated answer
             // Support both regular write and long/prepared writes
             addCharacteristic(
                 BluetoothGattCharacteristic(
@@ -83,7 +97,7 @@ class BlePairingServer(
                     BluetoothGattCharacteristic.PERMISSION_WRITE,
                 )
             )
-            // PubKey: readable, provider's ECDH public key
+            // PubKey: readable, provider's AUTHENTICATED offer (id|pubkey|proof)
             addCharacteristic(
                 BluetoothGattCharacteristic(
                     BleConstants.CHAR_PUBKEY_UUID,
@@ -111,19 +125,26 @@ class BlePairingServer(
         gattServer = null
     }
 
+    private fun failOnce(message: String) {
+        if (failed) return
+        failed = true
+        onPairingFailed(message)
+    }
+
     @SuppressLint("MissingPermission")
     private val gattCallback = object : BluetoothGattServerCallback() {
 
         /**
-         * Buffer for prepared (long) writes. BLE long writes arrive as multiple
-         * onCharacteristicWriteRequest calls with preparedWrite=true, each carrying
-         * a chunk at a given offset. We assemble the full payload here and process
-         * it when onExecuteWrite is called.
+         * Prepared (long) write buffers per device. BLE long writes arrive as
+         * multiple onCharacteristicWriteRequest calls with preparedWrite=true,
+         * each carrying a chunk at a given offset. Assembled on onExecuteWrite.
          */
         private val preparedWriteBuffer = mutableMapOf<String, ByteArray>()
+        private val preparedWriteNextOffset = mutableMapOf<String, Int>()
+        private val chunkAssemblers = mutableMapOf<String, PairingChunks>()
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
-            Log.i(TAG, "Server MTU changed to $mtu for ${device.address}")
+            Log.i(TAG, "Server MTU changed to $mtu")
         }
 
         override fun onCharacteristicReadRequest(
@@ -134,8 +155,18 @@ class BlePairingServer(
         ) {
             val response = when (characteristic.uuid) {
                 BleConstants.CHAR_IDENTITY_UUID -> deviceId.toByteArray(Charsets.UTF_8)
-                BleConstants.CHAR_PUBKEY_UUID -> sessionCrypto.publicKeyBase64.toByteArray(Charsets.UTF_8)
-                BleConstants.CHAR_WIFI_INFO_UUID -> "$wifiHost:$wifiPort".toByteArray(Charsets.UTF_8)
+                BleConstants.CHAR_PUBKEY_UUID -> runCatching {
+                    PairingHandshake.offer(
+                        oobToken,
+                        PairingHandshake.Identity(deviceId, sessionCrypto.publicKeyBase64),
+                    ).toByteArray(Charsets.UTF_8)
+                }.getOrElse {
+                    Log.e(TAG, "Failed to build offer")
+                    null
+                }
+                BleConstants.CHAR_WIFI_INFO_UUID -> {
+                    if (completed) "$wifiHost:$wifiPort".toByteArray(Charsets.UTF_8) else null
+                }
                 else -> null
             }
 
@@ -167,34 +198,56 @@ class BlePairingServer(
                 return
             }
 
-            if (preparedWrite) {
-                // Long write — buffer the chunk at the given offset.
-                // We'll process the full payload in onExecuteWrite().
-                val key = device.address
-                val existing = preparedWriteBuffer[key] ?: byteArrayOf()
-
-                // Extend the buffer to fit offset + value
-                val needed = offset + value.size
-                val buffer = if (existing.size < needed) {
-                    existing.copyOf(needed)
-                } else {
-                    existing
+            if (completed || failed || expired() || lockedOut()) {
+                if (responseNeeded) {
+                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
                 }
-                System.arraycopy(value, 0, buffer, offset, value.size)
-                preparedWriteBuffer[key] = buffer
+                if (!failed && (expired() || lockedOut())) {
+                    failOnce("Pairing window expired or too many attempts")
+                }
+                return
+            }
 
-                Log.d(TAG, "Prepared write chunk: offset=$offset, size=${value.size}, total=${buffer.size}")
-
+            if (preparedWrite) {
+                // Long write — validate offset contiguity and bounds, buffer the chunk.
+                val key = device.address
+                val expected = preparedWriteNextOffset[key] ?: 0
+                val existing = preparedWriteBuffer[key] ?: byteArrayOf()
+                if (offset != expected || offset != existing.size || existing.size + value.size > MAX_PAIRING_PAYLOAD) {
+                    Log.w(TAG, "Invalid prepared write chunk (offset=$offset, expected=$expected)")
+                    preparedWriteBuffer.remove(key); preparedWriteNextOffset.remove(key)
+                    if (responseNeeded) {
+                        gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+                    }
+                    return
+                }
+                preparedWriteBuffer[key] = existing + value
+                preparedWriteNextOffset[key] = offset + value.size
                 if (responseNeeded) {
                     gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
                 }
             } else {
-                // Regular (non-prepared) write — payload fits in a single ATT write.
-                Log.i(TAG, "Direct write: ${value.size} bytes")
-                if (responseNeeded) {
-                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+                // Regular write — application-level fragmentation with a 4-byte
+                // header (offset, total). Never assume one write is one message.
+                val assembler = chunkAssemblers.getOrPut(device.address) { PairingChunks() }
+                val complete = try {
+                    assembler.append(value)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Malformed pairing fragment")
+                    chunkAssemblers.remove(device.address)
+                    if (responseNeeded) {
+                        gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
+                    }
+                    registerFailure(device)
+                    return
                 }
-                handlePairingPayload(device, value)
+                if (responseNeeded) {
+                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+                }
+                if (complete != null) {
+                    chunkAssemblers.remove(device.address)
+                    handlePairingPayload(device, complete)
+                }
             }
         }
 
@@ -205,15 +258,21 @@ class BlePairingServer(
         ) {
             val key = device.address
             val buffer = preparedWriteBuffer.remove(key)
+            preparedWriteNextOffset.remove(key)
 
-            if (execute && buffer != null) {
-                Log.i(TAG, "Execute write: ${buffer.size} bytes assembled")
+            if (execute && buffer != null && buffer.isNotEmpty()) {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
                 handlePairingPayload(device, buffer)
             } else {
-                // Cancelled or no data
-                Log.w(TAG, "Execute write cancelled or empty")
-                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+                // Cancelled or no data — never acknowledge as success.
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
+            }
+        }
+
+        private fun registerFailure(device: BluetoothDevice) {
+            failedAttempts++
+            if (lockedOut()) {
+                failOnce("Too many failed pairing attempts")
             }
         }
 
@@ -221,44 +280,44 @@ class BlePairingServer(
             device: BluetoothDevice,
             value: ByteArray,
         ) {
-            // Expected format: "CODE|BASE64_PUBKEY|DEVICE_ID"
-            val payload = String(value, Charsets.UTF_8)
-            val parts = payload.split("|", limit = 3)
-
-            Log.i(TAG, "Pairing payload: ${payload.length} chars, parts=${parts.size}")
-
-            if (parts.size < 3) {
-                Log.w(TAG, "Malformed pairing payload: got ${parts.size} parts from ${payload.length} chars")
-                onPairingFailed("Malformed pairing data")
+            if (completed || failed || expired() || lockedOut()) {
+                failOnce("Pairing no longer active")
                 return
             }
-
-            val (code, remotePubKey, remoteDeviceId) = parts
-
-            if (code != expectedPairingCode) {
-                Log.w(TAG, "Wrong pairing code")
-                onPairingFailed("Wrong pairing code")
-                return
-            }
-
-            // Derive session key
             try {
-                sessionCrypto.deriveSessionKey(remotePubKey, code)
-            } catch (e: Exception) {
-                Log.e(TAG, "Key derivation failed", e)
-                onPairingFailed("Key derivation failed: ${e.message}")
-                return
-            }
-
-            Log.i(TAG, "Pairing successful with $remoteDeviceId")
-            onPairingComplete(
-                PairingResult(
-                    remoteDeviceId = remoteDeviceId,
-                    remotePublicKey = remotePubKey,
-                    wifiHost = wifiHost,
-                    wifiPort = wifiPort,
+                require(value.size <= MAX_PAIRING_PAYLOAD) { "Pairing payload too large" }
+                val payload = String(value, Charsets.UTF_8)
+                // Authenticates the consumer: proof binds token + provider identity + consumer identity.
+                val consumer = PairingHandshake.verifyAnswer(
+                    oobToken,
+                    PairingHandshake.Identity(deviceId, sessionCrypto.publicKeyBase64),
+                    payload,
                 )
-            )
+                require(consumer.id != deviceId) { "Consumer claims our own identity" }
+
+                sessionCrypto.deriveSessionKey(consumer.publicKey, oobToken)
+                completed = true
+                Log.i(TAG, "Pairing authenticated for consumer ${consumer.id.take(8)}…")
+                onPairingComplete(
+                    PairingResult(
+                        remoteDeviceId = consumer.id,
+                        remotePublicKey = consumer.publicKey,
+                        wifiHost = wifiHost,
+                        wifiPort = wifiPort,
+                    )
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Pairing rejected: ${e.message}")
+                registerFailure(device)
+                failOnce("Pairing authentication failed")
+            }
         }
+    }
+
+    companion object {
+        /** Answer payload bound: id(≤36) + '|' + pubkey(≤180) + '|' + proof(64). */
+        const val MAX_PAIRING_PAYLOAD = 512
+        const val PAIRING_WINDOW_MS = 5 * 60_000L
+        const val MAX_ATTEMPTS = 5
     }
 }

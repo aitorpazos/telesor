@@ -15,34 +15,47 @@ private const val TAG = "BlePairingClient"
 
 /**
  * Maximum ATT MTU we request. Android caps at 517.
- * The usable payload per GATT write/read = MTU − 3.
+ * The usable payload per GATT write = MTU − 3.
  */
 private const val REQUESTED_MTU = 512
 
 /**
- * GATT client used by the **consumer** to complete the pairing handshake
- * with a provider's [BlePairingServer].
+ * GATT client used by the **consumer** to complete the authenticated pairing
+ * handshake with a provider's [BlePairingServer] (protocol v2).
+ *
+ * The 256-bit pairing token is transferred out of band and never over BLE.
  *
  * Flow:
  * 1. Connect to the provider's GATT server
- * 2. Request a large MTU (the pairing payload is ~164 bytes)
+ * 2. Request a large MTU
  * 3. Discover services
  * 4. Read provider's identity (device ID)
- * 5. Read provider's ECDH public key
- * 6. Write our pairing code + public key + device ID to the pairing characteristic
+ * 5. Read provider's AUTHENTICATED offer `id|pubkey|proof(token)` and verify it —
+ *    an active attacker without the token cannot impersonate the provider
+ * 6. Write our authenticated answer `id|pubkey|proof(token, provider…)` to the
+ *    pairing characteristic, fragmented to the negotiated MTU
  * 7. Read WiFi connection info (IP:port) from provider
- * 8. Derive shared session key from ECDH + pairing code
- * 9. Report success with [PairingResult]
+ * 8. Derive the session key from ECDH(provider pubkey) + token
+ * 9. Report success with [PairingResult]; mutual key confirmation happens via
+ *    the encrypted TCP Hello
  */
 class BlePairingClient(
     private val context: android.content.Context,
     private val sessionCrypto: SessionCrypto,
-    private val pairingCode: String,
+    private val oobToken: String,
     private val deviceId: String,
     private val onPairingComplete: (PairingResult) -> Unit,
     private val onPairingFailed: (String) -> Unit,
 ) {
     private var gatt: BluetoothGatt? = null
+    private var completed = false
+    private var failed = false
+
+    private fun failOnce(message: String) {
+        if (failed) return
+        failed = true
+        onPairingFailed(message)
+    }
 
     @SuppressLint("MissingPermission")
     fun connect(device: BluetoothDevice) {
@@ -61,14 +74,13 @@ class BlePairingClient(
     private val gattCallback = object : BluetoothGattCallback() {
 
         private var remoteDeviceId: String? = null
-        private var remotePubKey: String? = null
+        private var providerIdentity: PairingHandshake.Identity? = null
         private var wifiInfo: String? = null
         private var service: BluetoothGattService? = null
         private var negotiatedMtu: Int = 23 // BLE default
 
-        // ---- Buffers for long reads (offset-based reassembly) ----
-        private var readBuffer = StringBuilder()
-        private var currentReadUuid: java.util.UUID? = null
+        // Outbound fragment queue for the pairing answer.
+        private var writeQueue: List<ByteArray> = emptyList()
 
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
@@ -84,8 +96,8 @@ class BlePairingClient(
                 g.requestMtu(REQUESTED_MTU)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 Log.w(TAG, "Disconnected (status=$status)")
-                if (remotePubKey == null) {
-                    onPairingFailed("Connection lost during pairing")
+                if (!completed) {
+                    failOnce("Connection lost during pairing")
                 }
             }
         }
@@ -98,32 +110,18 @@ class BlePairingClient(
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                onPairingFailed("Service discovery failed: $status")
+                failOnce("Service discovery failed: $status")
                 return
             }
 
             service = g.getService(BleConstants.SERVICE_UUID)
             if (service == null) {
-                onPairingFailed("Telesor service not found on remote device")
+                failOnce("Telesor service not found on remote device")
                 return
             }
 
             Log.i(TAG, "Services discovered, reading identity")
-            startLongRead(g, BleConstants.CHAR_IDENTITY_UUID)
-        }
-
-        // ---------- Long read helpers ----------
-
-        /**
-         * Begin reading a characteristic. Clears the buffer and issues the
-         * first readCharacteristic call; subsequent offset reads happen in
-         * [handleCharRead] when the returned chunk fills the (MTU−1) window.
-         */
-        private fun startLongRead(g: BluetoothGatt, uuid: java.util.UUID) {
-            readBuffer.clear()
-            currentReadUuid = uuid
-            val ch = service!!.getCharacteristic(uuid)
-            g.readCharacteristic(ch)
+            readCharacteristic(g, BleConstants.CHAR_IDENTITY_UUID)
         }
 
         // API < 33 callback
@@ -148,6 +146,11 @@ class BlePairingClient(
             handleCharRead(g, characteristic.uuid, status, value)
         }
 
+        /**
+         * A read callback delivers the COMPLETE characteristic value — Android
+         * performs any internal Read Blob chaining for us. Never treat it as a
+         * single ATT fragment that needs manual reassembly.
+         */
         private fun handleCharRead(
             g: BluetoothGatt,
             uuid: java.util.UUID,
@@ -155,70 +158,104 @@ class BlePairingClient(
             value: ByteArray?,
         ) {
             if (status != BluetoothGatt.GATT_SUCCESS || value == null) {
-                onPairingFailed("Read failed (status=$status). Try again.")
+                failOnce("Read failed (status=$status). Try again.")
                 return
             }
-
-            val chunk = String(value, Charsets.UTF_8)
-            readBuffer.append(chunk)
-
-            // BLE long-read: if the chunk exactly fills the ATT payload
-            // (MTU − 1), there may be more data. Android's stack issues
-            // automatic "Read Blob" requests for us, so each callback
-            // delivers the next offset chunk. A short chunk means we're done.
-            val attPayload = negotiatedMtu - 1
-            if (value.size >= attPayload) {
-                // More data expected — Android will trigger the next read
-                // automatically (Read Blob Request). Nothing to do here.
-                return
-            }
-
-            // Full value assembled
-            val fullValue = readBuffer.toString()
-            readBuffer.clear()
+            val fullValue = String(value, Charsets.UTF_8)
 
             when (uuid) {
                 BleConstants.CHAR_IDENTITY_UUID -> {
                     remoteDeviceId = fullValue
-                    Log.i(TAG, "Got remote device ID: $fullValue, reading pubkey")
-                    startLongRead(g, BleConstants.CHAR_PUBKEY_UUID)
+                    Log.i(TAG, "Got remote device ID: ${fullValue.take(8)}…, reading authenticated offer")
+                    readCharacteristic(g, BleConstants.CHAR_PUBKEY_UUID)
                 }
 
                 BleConstants.CHAR_PUBKEY_UUID -> {
-                    remotePubKey = fullValue
-                    Log.i(TAG, "Got remote pubkey (${fullValue.length} chars), writing pairing data")
-                    writePairingData(g)
+                    try {
+                        val identity = PairingHandshake.verifyOffer(oobToken, fullValue)
+                        require(identity.id == remoteDeviceId) { "Offer identity mismatch" }
+                        providerIdentity = identity
+                        Log.i(TAG, "Provider authenticated (${identity.id.take(8)}…), writing answer")
+                        writePairingAnswer(g)
+                    } catch (e: Exception) {
+                        failOnce("Provider authentication failed: ${e.message}")
+                    }
                 }
 
                 BleConstants.CHAR_WIFI_INFO_UUID -> {
                     wifiInfo = fullValue
-                    Log.i(TAG, "Got WiFi info: $fullValue")
+                    Log.i(TAG, "Got WiFi info")
                     completePairing()
                 }
             }
         }
 
-        // ---------- Write ----------
-
         @SuppressLint("MissingPermission")
-        private fun writePairingData(g: BluetoothGatt) {
-            val payload = "$pairingCode|${sessionCrypto.publicKeyBase64}|$deviceId"
-            val payloadBytes = payload.toByteArray(Charsets.UTF_8)
-            Log.i(TAG, "Pairing payload size: ${payloadBytes.size} bytes, MTU: $negotiatedMtu")
-
-            val pairingChar = service!!.getCharacteristic(BleConstants.CHAR_PAIRING_UUID)
-
+        private fun readCharacteristic(g: BluetoothGatt, uuid: java.util.UUID) {
+            val ch = service?.getCharacteristic(uuid) ?: run {
+                failOnce("Characteristic missing")
+                return
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                g.writeCharacteristic(
-                    pairingChar,
-                    payloadBytes,
-                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
-                )
+                g.readCharacteristic(ch)
             } else {
                 @Suppress("DEPRECATION")
-                pairingChar.value = payloadBytes
+                g.readCharacteristic(ch)
+            }
+        }
+
+        // ---------- Write ----------
+
+        /**
+         * Write the authenticated answer, fragmented to the negotiated MTU with
+         * [PairingChunks] headers. Fragments are sent strictly sequentially:
+         * the next one only after onCharacteristicWrite confirms the previous.
+         */
+        @SuppressLint("MissingPermission")
+        private fun writePairingAnswer(g: BluetoothGatt) {
+            val identity = providerIdentity ?: run {
+                failOnce("Provider identity missing")
+                return
+            }
+            val payload = try {
+                PairingHandshake.answer(
+                    oobToken,
+                    identity,
+                    PairingHandshake.Identity(deviceId, sessionCrypto.publicKeyBase64),
+                ).toByteArray(Charsets.UTF_8)
+            } catch (e: Exception) {
+                failOnce("Cannot build pairing answer: ${e.message}")
+                return
+            }
+            if (payload.size > BlePairingServer.MAX_PAIRING_PAYLOAD) {
+                failOnce("Pairing answer too large")
+                return
+            }
+
+            val pairingChar = service?.getCharacteristic(BleConstants.CHAR_PAIRING_UUID) ?: run {
+                failOnce("Pairing characteristic missing")
+                return
+            }
+
+            writeQueue = try {
+                PairingChunks.split(payload, negotiatedMtu - 3)
+            } catch (e: Exception) {
+                failOnce("Cannot fragment pairing answer: ${e.message}")
+                return
+            }
+            sendNextFragment(g, pairingChar)
+        }
+
+        @SuppressLint("MissingPermission")
+        private fun sendNextFragment(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+            val fragment = writeQueue.firstOrNull() ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                g.writeCharacteristic(characteristic, fragment, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+            } else {
                 @Suppress("DEPRECATION")
-                g.writeCharacteristic(pairingChar)
+                characteristic.value = fragment
+                @Suppress("DEPRECATION")
+                g.writeCharacteristic(characteristic)
             }
         }
 
@@ -227,49 +264,55 @@ class BlePairingClient(
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
-            if (characteristic.uuid == BleConstants.CHAR_PAIRING_UUID) {
-                if (status != BluetoothGatt.GATT_SUCCESS) {
-                    onPairingFailed("Pairing rejected by provider (wrong code?)")
-                    return
-                }
-                Log.i(TAG, "Pairing write accepted, reading WiFi info")
-                startLongRead(g, BleConstants.CHAR_WIFI_INFO_UUID)
+            if (characteristic.uuid != BleConstants.CHAR_PAIRING_UUID) return
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                failOnce("Pairing rejected by provider")
+                return
+            }
+            writeQueue = writeQueue.drop(1)
+            val next = writeQueue.firstOrNull()
+            if (next != null) {
+                sendNextFragment(g, characteristic)
+            } else {
+                Log.i(TAG, "Pairing answer accepted, reading WiFi info")
+                readCharacteristic(g, BleConstants.CHAR_WIFI_INFO_UUID)
             }
         }
 
         // ---------- Complete ----------
 
         private fun completePairing() {
-            val rpk = remotePubKey
+            val provider = providerIdentity
             val rid = remoteDeviceId
             val wifi = wifiInfo
 
-            if (rpk == null || rid == null || wifi == null) {
-                onPairingFailed("Incomplete pairing data")
+            if (provider == null || rid == null || wifi == null) {
+                failOnce("Incomplete pairing data")
                 return
             }
 
-            // Derive session key
+            // Derive session key from the AUTHENTICATED provider public key.
             try {
-                sessionCrypto.deriveSessionKey(rpk, pairingCode)
+                sessionCrypto.deriveSessionKey(provider.publicKey, oobToken)
             } catch (e: Exception) {
-                onPairingFailed("Key derivation failed: ${e.message}")
+                failOnce("Key derivation failed: ${e.message}")
                 return
             }
 
             val parts = wifi.split(":", limit = 2)
             if (parts.size != 2) {
-                onPairingFailed("Invalid WiFi info: $wifi")
+                failOnce("Invalid WiFi info")
                 return
             }
 
             val host = parts[0]
             val port = parts[1].toIntOrNull() ?: run {
-                onPairingFailed("Invalid port in WiFi info: $wifi")
+                failOnce("Invalid port in WiFi info")
                 return
             }
 
-            Log.i(TAG, "Pairing complete with $rid at $host:$port")
+            Log.i(TAG, "Pairing complete with ${rid.take(8)}… at $host:$port")
+            completed = true
 
             // Clean up GATT connection — we're moving to WiFi now
             gatt?.disconnect()
@@ -279,7 +322,7 @@ class BlePairingClient(
             onPairingComplete(
                 PairingResult(
                     remoteDeviceId = rid,
-                    remotePublicKey = rpk,
+                    remotePublicKey = provider.publicKey,
                     wifiHost = host,
                     wifiPort = port,
                 )
